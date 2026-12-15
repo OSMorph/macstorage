@@ -202,7 +202,7 @@ struct Inspector: View {
     }
 
     private func reclaimCaption(_ item: Item) -> String {
-        if item.action == .pickToTrash { return "in what you picked, after emptying the Trash" }
+        if item.action == .pickToTrash { return "selected to move to the Trash" }
         if item.tier == .leaveAlone || item.tier == .notRemovable { return "not removable" }
         return item.action.destination?.label ?? "depends on what you decide"
     }

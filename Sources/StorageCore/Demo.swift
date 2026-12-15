@@ -130,4 +130,158 @@ public enum Demo {
         }
         return History(scans: scans)
     }
+
+    // MARK: Free space around a cleanup
+
+    /// The walkthrough run's free-space readings. Canned: demo mode reads nothing.
+    public static let walkthroughFreeSpace = FreeSpace(before: gb(511.8), after: gb(546.9))
+
+    /// Separate canned observations. The entries' sizes never determine free space.
+    public static func trashDeletion(_ entries: [TrashEntry], in run: RunRecord, date: Date) -> RunRecord.TrashDeletion {
+        let readings = run.freeSpace == walkthroughFreeSpace
+            ? FreeSpace(before: gb(546.7), after: gb(548.2))
+            : FreeSpace(before: gb(26.5), after: gb(30.0))
+        return .init(date: date, deleted: entries, refused: [], freeSpace: readings)
+    }
+
+    /// Small cleanups of one example Mac, each a whole state for the screenshot tour.
+    public enum Scenario: Equatable, Sendable {
+        /// 5.0 GB measured by tools on the Mac, 8.0 GB moved to the Trash (2.0 GB of it
+        /// picked files) and 12.0 GB inside container VMs; free space rose from 24.0 to 27.0 GB.
+        case example
+        /// The example after a later confirmation deleted the 6.0 GB of caches from the Trash
+        /// (free space 26.5 → 30.0 GB, a day later). The 2.0 GB of picked files remain.
+        case exampleAfterTrash
+        /// The example's steps, but free space fell from 24.0 to 22.5 GB.
+        case freeSpaceDown
+        /// The example's steps with only the reading before; the one after failed.
+        case readingMissing
+        /// The second step failed with a long error, so the rest didn't start.
+        case failed
+        /// The compact copy History keeps of `exampleAfterTrash`, its full record gone.
+        case partialReceipt
+    }
+
+    /// Exact sizes in tenths of a gigabyte, so the example's totals add up byte for byte.
+    static func tenths(_ t: Int64) -> Int64 { t * 100_000_000 }
+
+    /// When the example Mac was scanned: a scan of its own, two days after the walkthrough's.
+    public static let exampleScanDate = scanDate.addingTimeInterval(2 * 86_400)
+
+    /// The example Mac: few targets per item, so lists stay short.
+    public static func exampleSnapshot() -> Snapshot {
+        func owner(_ id: String, _ name: String, _ kind: OwnerKind, _ location: String, hostBytes: Int64? = nil, ownVolume: Bool = false, _ facts: [Fact]) -> Owner {
+            Owner(id: id, name: name, kind: kind, location: location, isOwnVolume: ownVolume, hostBytes: hostBytes, items: facts.map(Rules.item))
+        }
+        let dockerData = "~/Library/Containers/com.docker.docker/Data/vms/0/data"
+        let podmanData = "~/.local/share/containers/podman/machine/applehv"
+        let owners = [
+            owner("go", "Go", .developerTools, "~/Library/Caches/go-build", [
+                Fact(.goBuildCache, onDisk: .bytes(tenths(20)), targets: list(4, { "~/Library/Caches/go-build/\(hex($0 + 9000, 2))" }, bytes: tenths(20)), root: "~/Library/Caches/go-build"),
+            ]),
+            owner("nix", "Nix store", .developerTools, "/nix (its own APFS volume)", ownVolume: true, [
+                Fact(.nixDeadPaths, onDisk: .bytes(tenths(34)), targets: list(3, { "/nix/store/\(hex($0 + 9100))-sample-1.\($0)" }, bytes: tenths(34)), counts: ["paths": 3]),
+                Fact(.nixLive, onDisk: .bytes(tenths(400))),
+            ]),
+            owner("chat", "Chat app", .apps, "~/Library/Caches/com.example.chat", [
+                Fact(.appCache, key: "chat", onDisk: .bytes(tenths(35)), targets: [Target("~/Library/Caches/com.example.chat", bytes: tenths(35))]),
+            ]),
+            owner("logs", "Logs", .system, "~/Library/Logs", [
+                Fact(.appLogs, onDisk: .bytes(tenths(25)), targets: [Target("~/Library/Logs/sample-service", bytes: tenths(15)), Target("~/Library/Logs/sample-agent", bytes: tenths(10))]),
+            ]),
+            owner("docker", "Docker Desktop", .developerTools, "~/Library/Containers/com.docker.docker", hostBytes: tenths(180), [
+                Fact(.dockerBuildCache, onDisk: .bytes(tenths(110)), reclaimable: .bytes(tenths(100)), targets: list(6, { "cache record \(hex($0 + 9200, 12))" }, bytes: tenths(100)),
+                     root: "desktop-linux", path: dockerData, counts: ["records": 6]),
+                Fact(.dockerDiskSlack, onDisk: .bytes(tenths(70)), path: dockerData),
+            ]),
+            owner("podman:sample", "Podman", .developerTools, podmanData, hostBytes: tenths(60), [
+                Fact(.podmanUnusedImages, key: "sample", onDisk: .bytes(tenths(40)), reclaimable: .bytes(tenths(35)), targets: list(2, { "localhost/sample-\($0 + 1):dev" }, bytes: tenths(35)),
+                     root: "sample", path: podmanData, counts: ["unused": 2, "total": 3]),
+                Fact(.dockerDiskSlack, onDisk: .bytes(tenths(20)), path: podmanData),
+            ]),
+            owner("downloads", "Downloads", .personalFiles, "~/Downloads", [
+                Fact(.downloads, onDisk: .bytes(tenths(90)), targets: [
+                    Target("~/Downloads/sample-dataset.zip", bytes: tenths(12)), Target("~/Downloads/installer.dmg", bytes: tenths(8)),
+                    Target("~/Downloads/archive.tar", bytes: tenths(30)),
+                ]),
+            ]),
+        ]
+        let disk = DiskUsage(total: tenths(2451), free: tenths(240), purgeable: tenths(6), dataVolumeUsed: tenths(1800))
+        return Snapshot(date: exampleScanDate, scanDuration: 142, disk: disk, owners: owners,
+                        coverage: [CoverageEntry(area: "Full Disk Access", status: .measured, detail: "Granted.")])
+    }
+
+    /// The scenario's cleanup of the example Mac, the latest first in its History.
+    public static func exampleHistory(_ scenario: Scenario) -> History {
+        History(scans: [ScanSummary(exampleSnapshot())], runs: [exampleRun(scenario)])
+    }
+
+    /// The scenario's cleanup: every automatic item ticked and two downloads picked, run
+    /// 20 minutes after the example scan.
+    public static func exampleRun(_ scenario: Scenario) -> RunRecord {
+        switch scenario {
+        case .exampleAfterTrash:
+            var run = exampleRun(.example)
+            run.trashDeletions.append(trashDeletion(run.stillInTrash.filter { !$0.picked }, in: run, date: run.finished.addingTimeInterval(26 * 3600)))
+            return run
+        case .partialReceipt:
+            var run = exampleRun(.exampleAfterTrash)
+            run.isCompact = true
+            for i in run.steps.indices { run.steps[i].step.item.targets = [] }
+            return run
+        case .example, .freeSpaceDown, .readingMissing, .failed:
+            break
+        }
+        let snapshot = exampleSnapshot(), started = exampleScanDate.addingTimeInterval(20 * 60)
+        let plan = CleanupPlan(snapshot: snapshot, selected: Set(snapshot.owners.flatMap(\.items).filter(\.isAutomaticCleanup).map(\.id)),
+                               picks: ["downloads/downloads": [Target("~/Downloads/sample-dataset.zip"), Target("~/Downloads/installer.dmg")]],
+                               previewTime: started)
+        let measured: [ItemKind: Int64] = [.goBuildCache: tenths(18), .nixDeadPaths: tenths(32), .dockerBuildCache: tenths(90), .podmanUnusedImages: tenths(30)]
+        var stopped = false
+        let steps = plan.steps.map { step -> RunRecord.StepResult in
+            if stopped { return .init(step: step, outcome: .notRun(reason: "Not started because an earlier step failed or only partly succeeded.")) }
+            if step.destination == .trash {
+                let moved = step.approvedTargets.map {
+                    TrashEntry(original: $0.id, landed: "~/.Trash/" + ($0.id.split(separator: "/").last.map(String.init) ?? $0.id), identity: nil, bytes: $0.bytes ?? 0, picked: step.item.tier == .review)
+                }
+                return .init(step: step, outcome: .done(measured: moved.map(\.bytes).reduce(0, +)), trashed: moved)
+            }
+            let command = executed(step, previewTime: started)
+            if scenario == .failed, step.item.kind == .nixDeadPaths {
+                stopped = true
+                let problem = "error: cannot delete path '\(step.approvedTargets[1].id)' since it is still alive. To find out why, use: nix-store --query --roots and nix-store --query --referrers-closure / error: 1 of 3 approved store paths could not be deleted because another profile started using it after the scan"
+                return .init(step: step, outcome: .failed(error: problem + " The tool may have removed some targets before it failed; scan again to see what's left."),
+                             executed: [command + "   [failed: \(problem)]"])
+            }
+            return .init(step: step, outcome: .done(measured: measured[step.item.kind]), executed: [command])
+        }
+        let after: Int64? = switch scenario {
+        case .freeSpaceDown: tenths(225)
+        case .readingMissing: nil
+        case .failed: tenths(257)
+        default: tenths(270)
+        }
+        return RunRecord(id: exampleID(scenario), started: started, finished: started.addingTimeInterval(scenario == .failed ? 41 : 95), steps: steps,
+                         freeSpace: FreeSpace(before: tenths(240), after: after))
+    }
+
+    /// A fixed ID per run. The example keeps its ID after the later deletion and in its compact copy.
+    static func exampleID(_ scenario: Scenario) -> UUID {
+        let n = switch scenario {
+        case .example, .exampleAfterTrash, .partialReceipt: 1
+        case .freeSpaceDown: 2
+        case .readingMissing: 3
+        case .failed: 4
+        }
+        return UUID(uuidString: "00000000-0000-4000-8000-00000000000\(n)")!
+    }
+
+    /// The command line the executor would record for the step.
+    static func executed(_ step: CleanupStep, previewTime: Date) -> String {
+        switch step.item.action {
+        case .runOnTargets(let c, _): ([c.tool] + c.resolvedArguments(previewTime: previewTime) + step.approvedTargets.map(\.id)).joined(separator: " ")
+        case .runAfterRecheck(let c, _), .clearFolder(let c, _, _): ([c.tool] + c.resolvedArguments(previewTime: previewTime)).joined(separator: " ")
+        default: step.item.name
+        }
+    }
 }

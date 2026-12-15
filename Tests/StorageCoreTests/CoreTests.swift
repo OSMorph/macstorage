@@ -225,7 +225,7 @@ final class CleanupPlanTests: XCTestCase {
         let plan = CleanupPlan(snapshot: snapshot, selected: ["go/goBuildCache", "docker/dockerUnusedVolumes", "node/pnpmStore"], picks: picks)
         XCTAssertEqual(plan.steps.map(\.id), ["go/goBuildCache", "downloads/downloads"], "volumes and pnpm are never automatic")
         XCTAssertEqual(plan.pickedSteps.count, 1)
-        XCTAssertEqual(plan.expected(.trash), 600_000_000)
+        XCTAssertEqual(plan.expectedText(.trash), "600 MB")
     }
 
     func testPicksOutsideTheItemAreIgnored() {
@@ -257,28 +257,31 @@ final class RunRecordTests: XCTestCase {
 
     func index(_ run: RunRecord, _ id: String) -> Int { run.steps.firstIndex { $0.step.id == id }! }
 
-    func testFreedIsMeasuredAndSplitAndSkipsCountNothing() {
+    func column(_ run: RunRecord, _ d: Destination) -> RunSummary.Column? { run.summary.columns.first { $0.destination == d } }
+
+    func testReductionsAreMeasuredAndSkipsCountNothing() {
         let run = makeRun()
         XCTAssertEqual(run.doneCount, 1)
-        XCTAssertEqual(run.freed(.mac), 2_900_000_000, "the re-measured figure, not the 3.0 GB prediction")
-        XCTAssertEqual(run.freed(.containerDisk), 0)
-        XCTAssertTrue(run.trashed.isEmpty, "the Downloads step didn't run")
+        XCTAssertEqual(column(run, .mac)?.amount, "2.9 GB reduction", "the re-measured figure, not the 3.0 GB prediction")
+        XCTAssertEqual(column(run, .trash)?.amount, "No steps ran", "the Downloads step didn't run")
+        XCTAssertTrue(run.trashed.isEmpty)
     }
 
     func testUnmeasuredStepsAreReportedAsPredictions() {
         var run = makeRun()
         run.steps[index(run, "go/goBuildCache")].outcome = .done(measured: nil)
-        XCTAssertEqual(run.freed(.mac), 0)
-        XCTAssertEqual(run.unmeasured(.mac), Demo.gb(3))
-        XCTAssertTrue(Receipt.text(run).contains("predicted 3.0 GB, not re-measured"))
+        XCTAssertEqual(column(run, .mac)?.amount, "Not re-measured")
+        XCTAssertEqual(column(run, .mac)?.details, ["Predicted 3.0 GB for steps that ran"])
+        XCTAssertTrue(Receipt.text(run).contains("DONE · Go · Build cache · Not re-measured · predicted 3.0 GB\n"))
     }
 
     func testReceiptLeadsWithOutcomeAndSeparatesPlannedFromExecuted() {
         let text = Receipt.text(makeRun())
-        XCTAssertTrue(text.contains("DONE · Go · Build cache · 2.9 GB freed, measured"))
-        XCTAssertTrue(text.contains("SKIPPED · Docker Desktop · Build cache"))
-        XCTAssertTrue(text.contains("NOT RUN · Downloads · Downloads folder · Cleanup was stopped before this step."))
+        XCTAssertTrue(text.contains("DONE · Go · Build cache · 2.9 GB measured reduction · predicted 3.0 GB\n"))
+        XCTAssertTrue(text.contains("SKIPPED · Docker Desktop · Build cache · Nothing removed\n  The list changed since the preview.\n"))
+        XCTAssertTrue(text.contains("NOT RUN · Downloads · Downloads folder · Not started\n  Cleanup was stopped before this step.\n"))
         XCTAssertTrue(text.contains("Planned, not executed:\n    ~/Downloads/Docker.dmg"))
+        XCTAssertFalse(text.contains(Receipt.partialNote), "a full record")
     }
 
     func testPartialStepsKeepTheirProblemsAndStopTheRun() {
@@ -306,7 +309,7 @@ final class RunRecordTests: XCTestCase {
         var run = makeRun()
         let i = index(run, "go/goBuildCache")
         run.steps[i] = .init(step: run.steps[i].step, outcome: .failed(error: "boom"), executed: ["go clean -cache   [failed: boom]"])
-        XCTAssertTrue(Receipt.text(run).contains("FAILED · Go · Build cache · boom\n  Commands run:\n    go clean -cache   [failed: boom]"))
+        XCTAssertTrue(Receipt.text(run).contains("FAILED · Go · Build cache · Effect unknown · predicted 3.0 GB\n  Error: boom\n  Commands run:\n    go clean -cache   [failed: boom]"))
     }
 
     func testCleanupStateSeparatesDonePartialAndPicks() {
@@ -336,7 +339,8 @@ final class RunRecordTests: XCTestCase {
         let i = index(run, "go/goBuildCache")
         run.steps[i].leftAlone = ["~/x: replaced or changed since the scan."]
         XCTAssertEqual(run.summaryText, "0 of 3 steps done, 1 partly done, 1 skipped, 1 not run.")
-        XCTAssertTrue(Receipt.text(run).contains("PARTLY DONE (some left alone) · Go · Build cache"))
+        XCTAssertEqual(run.steps[i].outcomeLabel, "Partly done (some left alone)")
+        XCTAssertTrue(Receipt.text(run).contains("PARTLY DONE (SOME LEFT ALONE) · Go · Build cache"))
     }
 
     func testATrashStepSkippedForARunningAppStaysTicked() {
@@ -360,30 +364,6 @@ final class RunRecordTests: XCTestCase {
         XCTAssertEqual(step.expectedText, "≥ 5.0 GB")
     }
 
-    func testFreedTextNeverOverstatesWhatsKnown() {
-        var run = makeRun()
-        let go = index(run, "go/goBuildCache")
-        XCTAssertEqual(run.freedText(.mac), "2.9 GB", "exact only")
-        let estimate = TrashEntry(original: "~/a", landed: "/t/a", identity: nil, bytes: 10_000_000_000, picked: false, isEstimate: true)
-        run.trashDeletions = [.init(date: Demo.scanDate, deleted: [estimate], refused: [])]
-        XCTAssertEqual(run.freedText(.mac), "2.9 GB + ≈ 10.0 GB estimated", "exact plus estimate")
-        run.steps[go].outcome = .done(measured: nil)
-        XCTAssertEqual(run.freedText(.mac), "≈ 10.0 GB estimated, the rest not re-measured", "an estimate is never a minimum")
-        run.trashDeletions = []
-        XCTAssertEqual(run.freedText(.mac), "Not re-measured")
-        run.trashDeletions = [.init(date: Demo.scanDate, deleted: [estimate], refused: [])]
-        run.steps[go].outcome = .done(measured: 1_000_000_000)
-        run.steps.append(run.steps[go])
-        run.steps[run.steps.count - 1].step.item.id = "go/other"
-        run.steps[run.steps.count - 1].outcome = .done(measured: nil)
-        XCTAssertEqual(run.freedText(.mac), "≥ 1.0 GB + ≈ 10.0 GB estimated", "minimum only over measured bytes")
-        run.steps.removeLast()
-        run.trashDeletions = [.init(date: Demo.scanDate, deleted: [TrashEntry(original: "~/b", landed: "/t/b", identity: nil, bytes: 0, picked: false, isEstimate: true)], refused: [])]
-        XCTAssertEqual(run.freedText(.mac), "1.0 GB + ≈ 0 bytes estimated", "an estimated zero keeps its qualifier")
-        run.steps[go].outcome = .done(measured: 0)
-        XCTAssertEqual(run.freedText(.mac), "≈ 0 bytes")
-    }
-
     func testSeriesBreakAtUnmeasuredScans() {
         let points = segmented([5, 6, nil, 9, nil, nil, 4, 2])
         XCTAssertEqual(points.map(\.index), [0, 1, 3, 6, 7])
@@ -392,19 +372,16 @@ final class RunRecordTests: XCTestCase {
         XCTAssertTrue(segmented([nil, nil]).isEmpty)
     }
 
-    func testTrashDeletionIsItsOwnEventAndOnlyCountsDeletedEntries() {
+    func testPicksComeFirstAndOnlyDeletedEntriesLeaveTheRecord() {
         var run = makeRun()
         let mine = TrashEntry(original: "~/Downloads/a.iso", landed: "/t/a.iso", identity: nil, bytes: 7, picked: true)
         let cache = TrashEntry(original: "~/Library/Caches/x", landed: "/t/x", identity: nil, bytes: 5, picked: false)
         let i = index(run, "downloads/downloads")
         run.steps[i] = .init(step: run.steps[i].step, outcome: .done(measured: 12), trashed: [cache, mine])
         XCTAssertEqual(run.trashed.first, mine, "the user's own files come first")
-        run.trashDeletions.append(.init(date: Demo.scanDate, deleted: [cache], refused: ["/t/gone"]))
-        XCTAssertEqual(run.deletedFromTrash, 5)
+        run.trashDeletions.append(.init(date: Demo.scanDate, deleted: [cache], refused: []))
         XCTAssertEqual(run.stillInTrash, [mine])
-        let text = Receipt.text(run)
-        XCTAssertTrue(text.contains("deleted 1 item (5 bytes) from the Trash permanently:\n    ~/Library/Caches/x"))
-        XCTAssertTrue(text.contains("Refused (moved, replaced or restored since):\n    /t/gone"))
+        XCTAssertTrue(Receipt.text(run).contains("Deleted later from the Trash · 5 bytes\n  "))
     }
 }
 

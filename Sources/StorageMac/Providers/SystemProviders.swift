@@ -18,6 +18,17 @@ public struct SystemProvider: Provider {
                          dataVolumeUsed: total > 0 ? volumeUsed(dataVolume).map { min($0, total - free) } : nil)
     }
 
+    /// Free space on `/` as macOS ordinarily reports it (no purgeable space), read afresh.
+    /// Nil when the read fails, unlike `diskUsage().free`, which would say zero.
+    public static func availableCapacity() -> Int64? {
+        validCapacity((try? URL(fileURLWithPath: "/").resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity)
+    }
+
+    /// A reported capacity, or nil when there's none or it's negative. Zero is a real reading.
+    static func validCapacity(_ reported: Int?) -> Int64? {
+        reported.flatMap { $0 >= 0 ? Int64($0) : nil }
+    }
+
     /// True when a volume is mounted at `path` (not just a folder on the volume above it).
     static func isMountPoint(_ path: String) -> Bool {
         var fs = statfs()

@@ -1,44 +1,70 @@
 import AppKit
+import Darwin
 import StorageCore
 import SwiftUI
 
 /// Launch options:
 /// - `--demo`: show sample data and simulate cleanups (nothing is touched).
-/// - `--snapshots <folder>`: walk every screen, save each as a PNG, then quit (used by CI).
+/// - `--snapshots <empty folder>`: with `--demo` only, walk every screen at the window's default
+///   and minimum sizes, save each as a PNG, then quit (used by CI).
+/// - `--check-missing-sheet`: with `--demo --snapshots`, ask the tour for a sheet that was never
+///   opened. The tour must fail and save nothing (used by CI).
 /// - `--appearance light|dark`: force an appearance.
 struct LaunchOptions {
     var demo = false
     var snapshots: URL?
+    var checkMissingSheet = false
     var appearance: NSAppearance.Name?
+    /// Why the app can't start with these options.
+    var problem: String?
 
     static let current = LaunchOptions(CommandLine.arguments)
 
     init(_ args: [String]) {
         demo = args.contains("--demo")
-        if let i = args.firstIndex(of: "--snapshots"), args.indices.contains(i + 1) { snapshots = URL(fileURLWithPath: args[i + 1]) }
+        checkMissingSheet = args.contains("--check-missing-sheet")
+        let folder = args.firstIndex(of: "--snapshots").map { args.indices.contains($0 + 1) && !args[$0 + 1].hasPrefix("--") ? args[$0 + 1] : "" }
+        if let folder, !folder.isEmpty { snapshots = URL(fileURLWithPath: folder) }
         if let i = args.firstIndex(of: "--appearance"), args.indices.contains(i + 1) {
             appearance = args[i + 1] == "dark" ? .darkAqua : .aqua
         }
+        // Screenshots only ever show sample data: the tour never scans or cleans up this Mac.
+        problem = if folder?.isEmpty == true { "--snapshots needs a folder" }
+            else if snapshots != nil, !demo { "--snapshots works only with --demo" }
+            else if checkMissingSheet, snapshots == nil { "--check-missing-sheet works only with --demo --snapshots" }
+            else { nil }
     }
 }
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    static let model = AppModel(demo: LaunchOptions.current.demo)
+    /// The window's model. Options the app can't start with end it here, before any model exists.
+    static let slot: ModelSlot = {
+        guard getuid() != 0, geteuid() != 0 else {
+            FileHandle.standardError.write(Data("macstorage: open the app as a regular user.\n".utf8))
+            exit(77)
+        }
+        let options = LaunchOptions.current
+        if let problem = options.problem {
+            FileHandle.standardError.write(Data("macstorage: \(problem)\n".utf8))
+            exit(64)
+        }
+        return ModelSlot(AppModel(demo: options.demo))
+    }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let options = LaunchOptions.current
         if let name = options.appearance { NSApp.appearance = NSAppearance(named: name) }
-        guard let folder = options.snapshots else { return }
-        Task { await SnapshotTour(model: Self.model, folder: folder).run() }
+        guard options.snapshots != nil else { return }
+        Task { await SnapshotTour.run(Self.slot, options) }
     }
 
     /// Full Disk Access may have been turned on in System Settings meanwhile.
-    func applicationDidBecomeActive(_ notification: Notification) { Self.model.refreshAccess() }
+    func applicationDidBecomeActive(_ notification: Notification) { Self.slot.model.refreshAccess() }
 
     /// Quitting during a cleanup lets the current step finish and the run be recorded first.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let model = Self.model
+        let model = Self.slot.model
         if model.isBusy {
             // If the record couldn't be saved, stay open: the results offer to save it again.
             // Once it's done, quitting goes through the unsaved-records question if any remain.
@@ -68,131 +94,363 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// Holds the model the window shows. Only the screenshot tour replaces it, to start each pass afresh.
+@MainActor @Observable
+final class ModelSlot {
+    var model: AppModel
+    init(_ model: AppModel) { self.model = model }
+}
+
+/// The main window's content. A new model brings new views, so no view state carries over.
+struct MainContent: View {
+    static let defaultSize = CGSize(width: 1280, height: 860)
+    static let minimumSize = CGSize(width: 1040, height: 700)
+    let slot: ModelSlot
+
+    var body: some View {
+        RootView(model: slot.model)
+            .id(ObjectIdentifier(slot.model))
+            .frame(minWidth: Self.minimumSize.width, minHeight: Self.minimumSize.height)
+    }
+}
+
 @main
 struct MacStorageApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @State private var model = AppDelegate.model
+    @State private var slot = AppDelegate.slot
 
     var body: some Scene {
         Window("macstorage", id: "main") {
-            RootView(model: model).frame(minWidth: 1040, minHeight: 700)
+            MainContent(slot: slot)
         }
-        .defaultSize(width: 1280, height: 860)
+        .defaultSize(MainContent.defaultSize)
         .commands {
             CommandGroup(after: .newItem) {
-                Button("Scan Again") { model.scan() }.keyboardShortcut("r").disabled(model.scanning != nil || model.demo || model.sheet != nil)
+                Button("Scan Again") { slot.model.scan() }.keyboardShortcut("r").disabled(slot.model.scanning != nil || slot.model.demo || slot.model.sheet != nil)
             }
         }
     }
 }
 
-/// Walks every screen and state and saves a PNG of each, for automated QA.
+extension View {
+    /// Marks this view for the screenshot tour, which checks the marker is on screen before a
+    /// shot. Only under `--demo --snapshots`: the marker is invisible, takes no clicks and is
+    /// hidden from accessibility. Otherwise this adds nothing.
+    @ViewBuilder func snapshotMarker(_ name: String) -> some View {
+        if SnapshotTour.isActive {
+            background(SnapshotMarker(name: name).accessibilityHidden(true).allowsHitTesting(false))
+        } else {
+            self
+        }
+    }
+}
+
+struct SnapshotMarker: NSViewRepresentable {
+    let name: String
+    func makeNSView(context: Context) -> SnapshotMarkerView { SnapshotMarkerView() }
+    func updateNSView(_ view: SnapshotMarkerView, context: Context) { view.name = name }
+}
+
+/// An empty view the tour finds in the window's view hierarchy.
+final class SnapshotMarkerView: NSView {
+    var name = ""
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Walks every screen and state at the window's default and minimum sizes and saves a PNG of
+/// each, for automated QA. Each shot waits, up to a deadline, until its screen is on display and
+/// the app is in the state it shows. Anything else fails the tour instead of being saved.
+///
+/// Each pass shows the cleanup receipts, then walks the sample Mac. Every receipt and the walk
+/// begin with `start()`, which gives a fresh demo model, then set up their state and call
+/// `shot(_:_:)` with the surface and model state they expect.
 @MainActor
 struct SnapshotTour {
-    let model: AppModel
+    let slot: ModelSlot
     let folder: URL
+    let window: NSWindow
+    /// The window's content size in this pass, and what its file names add before the appearance.
+    let size: CGSize
+    let suffix: String
+    /// "light" or "dark" when `--appearance` asked for one.
+    let appearance: String?
+    var model: AppModel { slot.model }
+
+    /// True only for `--demo --snapshots`, the one launch in which views carry markers.
+    static let isActive = LaunchOptions.current.demo && LaunchOptions.current.snapshots != nil
+    static let deadline: Duration = .seconds(30)
+    /// The markers RootView puts on its content: exactly one shows at a time.
+    static let roots = Set(AppSection.allCases.map(\.rawValue) + ["welcome"])
+
+    /// What a shot captures.
+    enum Surface {
+        /// The main window's content with no sheet attached, showing this root (a section or
+        /// "welcome") and at least the other markers listed.
+        case window(String, also: Set<String> = [])
+        /// The sheet attached to the main window, showing this marker and no other.
+        case sheet(String)
+    }
+
+    struct Failure: Error, CustomStringConvertible { let description: String }
+    typealias Shown = (view: NSView, appearance: String)
 
     static func log(_ message: String) {
         FileHandle.standardError.write(Data("snapshot tour: \(message)\n".utf8))
     }
 
-    func run() async {
-        Self.log("started, writing to \(folder.path)")
-        let watchdog = Task { try? await Task.sleep(for: .seconds(240)); guard !Task.isCancelled else { return }; Self.log("timed out"); exit(2) }
+    /// Takes every shot into `options.snapshots`, then quits. Exits with 1 when a shot fails
+    /// and 2 on timeout.
+    static func run(_ slot: ModelSlot, _ options: LaunchOptions) async {
+        guard let folder = options.snapshots else { return }
+        log("started, writing to \(folder.path)")
+        let watchdog = Task { try? await Task.sleep(for: .seconds(240)); guard !Task.isCancelled else { return }; log("timed out"); exit(2) }
         defer { watchdog.cancel() }
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let window = await mainWindow()
-        // Key and active, so the sidebar and controls render as they do in use.
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-        Self.log("capturing a \(Int(window.frame.width))×\(Int(window.frame.height)) window")
-
-        for section in AppSection.allCases {
-            model.section = section
-            await shot(section.rawValue, window)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            // Only this run's images may end up there.
+            guard try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty else { throw Failure(description: "\(folder.path) isn't empty") }
+            let window = await mainWindow(slot)
+            // Key and active, so the sidebar and controls render as they do in use.
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            let appearance = options.appearance.map { $0 == .darkAqua ? "dark" : "light" }
+            for (size, suffix) in [(MainContent.defaultSize, ""), (MainContent.minimumSize, "-min")] {
+                let tour = SnapshotTour(slot: slot, folder: folder, window: window, size: size, suffix: suffix, appearance: appearance)
+                if options.checkMissingSheet { try await tour.start(); try await tour.checkMissingSheet() }
+                try await tour.receipts()
+                try await tour.start()
+                try await tour.walk()
+            }
+        } catch {
+            log("failed: \(error)")
+            exit(1)
         }
-        // What a first scan stopped early looks like: some areas finished, the rest not, and
-        // no cleanup yet. Taken before the demo cleanup so the two states don't mix.
-        if var partial = model.snapshot {
-            let full = partial
-            partial.date = .now
-            partial.owners.removeAll { ["docker", "git"].contains($0.id) }
-            partial.folders = [:]
-            partial.coverage.removeAll { $0.area.hasPrefix("Docker") || $0.area.hasPrefix("Home folder") }
-            partial.coverage += ["Container engines", "Git checkouts", "Folder sizes"].map { CoverageEntry(area: $0, status: .stopped, detail: "Not finished: the scan was stopped.") }
-            model.setSnapshot(partial)
-            model.section = .overview
-            await shot("overview-partial-scan", window)
-            model.section = .coverage
-            await shot("coverage-partial-scan", window)
-            model.setSnapshot(full)
-        }
-        model.section = .folders
-        model.openFolder("~/Library")
-        model.selectedFolder = "Caches"
-        await shot("folders-library", window)
-        model.openFolder("~")
-        model.show(owner: "docker", item: "docker/dockerBuildCache")
-        await shot("owners-docker", window)
-        model.show(owner: "docker", item: "docker/dockerUnusedVolumes")
-        await shot("owners-docker-volumes", window)
-        model.show(owner: "downloads", item: "downloads/downloads")
-        model.picks["downloads/downloads"] = ["~/Downloads/Xcode_26.1.xip", "~/Downloads/Docker.dmg"]
-        await shot("owners-downloads-picked", window)
-        model.section = .cleanup
-        model.selected.insert("docker/dockerUnusedImages")
-        await shot("cleanup-with-picks", window)
-        model.openPreview()
-        await shot("sheet-preview", window, sheet: true)
-        if case .preview(let plan)? = model.sheet {
-            model.run(plan)
-            await shot("sheet-running", window, sheet: true, wait: 0.5)
-            while case .running? = model.sheet { try? await Task.sleep(for: .milliseconds(200)) }
-            await shot("sheet-results", window, sheet: true)
-        }
-        model.sheet = nil
-        model.section = .history
-        await shot("history-after-cleanup", window)
-        model.show(owner: "go", item: "go/goModuleCache")
-        await shot("owners-cleaned-item", window)
-        let saved = model.snapshot
-        model.section = .overview
-        model.setSnapshot(nil)
-        await shot("welcome", window)
-        model.setSnapshot(saved)
-        Self.log("done")
+        log("done")
         NSApp.terminate(nil)
     }
 
     /// The app's window, or one made for the tour if none appeared (headless CI sessions).
-    private func mainWindow() async -> NSWindow {
+    private static func mainWindow(_ slot: ModelSlot) async -> NSWindow {
         for _ in 0..<20 {
             if let w = NSApp.windows.first(where: { $0.isVisible && $0.sheetParent == nil && $0.contentView != nil }) { return w }
             try? await Task.sleep(for: .milliseconds(250))
         }
-        Self.log("no window appeared; creating one")
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 860), styleMask: [.titled, .closable, .resizable],
+        log("no window appeared; creating one")
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: MainContent.defaultSize), styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
-        window.contentView = NSHostingView(rootView: RootView(model: model).frame(width: 1280, height: 860))
+        // Sized by the window down to the content's minimum, like the app's own window.
+        let host = NSHostingView(rootView: MainContent(slot: slot))
+        host.sizingOptions = .minSize
+        window.contentView = host
         window.makeKeyAndOrderFront(nil)
         return window
     }
 
-    private func shot(_ name: String, _ window: NSWindow, sheet: Bool = false, wait: Double = 0.6) async {
-        try? await Task.sleep(for: .seconds(wait))
-        guard let view = (sheet ? window.attachedSheet ?? window : window).contentView,
-              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
-            Self.log("\(name): nothing to capture")
-            return
+    /// Starts a pass or scenario afresh: no sheet, a new demo model (the sample scan and history,
+    /// the usual ticks, nothing picked, selected or opened) and the window at the pass's size.
+    func start(_ scenario: Demo.Scenario? = nil) async throws {
+        model.sheet = nil
+        slot.model = AppModel(demo: true, scenario: scenario)
+        window.setContentSize(size)
+        _ = try await waitFor(.window("overview"), "start\(suffix)", settle: .milliseconds(300)) { model.sheet == nil && model.section == .overview }
+    }
+
+    /// For `--check-missing-sheet`: asks for the preview sheet without opening it. The shot must
+    /// fail with "missing attached sheet" and save nothing.
+    private func checkMissingSheet() async throws {
+        model.section = .cleanup
+        try await shot("sheet-preview", .sheet("preview"))
+        throw Failure(description: "sheet-preview: captured a sheet that was never opened")
+    }
+
+    /// One example cleanup per state, in the results sheet or opened in History. Each starts
+    /// from a fresh model, so no sheet, view state, confirmation or pick carries over: several
+    /// show the same run. The shot checks the record shown is the scenario's, with its figures.
+    private func receipts() async throws {
+        let cases: [(state: String, scenario: Demo.Scenario, surface: Surface)] = [
+            ("results-free-gap", .example, .sheet("results")),
+            ("results-free-down", .freeSpaceDown, .sheet("results")),
+            ("results-unmeasured", .readingMissing, .sheet("results")),
+            ("results-failed", .failed, .sheet("results")),
+            ("results-trash-confirm", .example, .sheet("trash-confirm")),
+            ("results-after-trash", .exampleAfterTrash, .sheet("after-trash")),
+            ("history-receipt-open", .exampleAfterTrash, .window("history", also: ["receipt-open"])),
+            ("history-receipt-partial", .partialReceipt, .window("history", also: ["receipt-partial"])),
+        ]
+        for c in cases {
+            let name = c.state + suffix, run = Demo.exampleRun(c.scenario)
+            let inHistory = if case .window = c.surface { true } else { false }
+            let confirm = c.state == "results-trash-confirm"
+            try await start(c.scenario)
+            guard let loaded = model.history.runs.first else { throw Failure(description: "\(name): no demo run") }
+            if inHistory {
+                model.section = .history
+                model.openRunID = loaded.id
+            } else {
+                model.sheet = .results(loaded)
+            }
+            let shown = { inHistory ? model.sheet == nil && model.history.runs == [run] : model.sheet == .results(run) }
+            if confirm {
+                // Opened on results already showing, as the button does; nothing is ticked.
+                _ = try await waitFor(.sheet("results"), name, settle: .milliseconds(300)) { shown() && model.confirmingTrashRunID == nil }
+                model.confirmingTrashRunID = run.id
+            }
+            try await shot(c.state, c.surface) { shown() && model.picks.isEmpty && model.confirmingTrashRunID == (confirm ? run.id : nil) }
         }
+    }
+
+    /// Every section, a stopped first scan, then a cleanup from picks through to History.
+    private func walk() async throws {
+        for section in AppSection.allCases {
+            model.section = section
+            try await shot(section.rawValue, .window(section.rawValue))
+        }
+        // What a first scan stopped early looks like: some areas finished, the rest not, and
+        // no cleanup yet. Taken before the demo cleanup so the two states don't mix.
+        guard let full = model.snapshot else { throw Failure(description: "the demo has no scan") }
+        var partial = full
+        partial.date = .now
+        partial.owners.removeAll { ["docker", "git"].contains($0.id) }
+        partial.folders = [:]
+        partial.coverage.removeAll { $0.area.hasPrefix("Docker") || $0.area.hasPrefix("Home folder") }
+        partial.coverage += ["Container engines", "Git checkouts", "Folder sizes"].map { CoverageEntry(area: $0, status: .stopped, detail: "Not finished: the scan was stopped.") }
+        model.setSnapshot(partial)
+        model.section = .overview
+        try await shot("overview-partial-scan", .window("overview")) { model.snapshot?.isPartial == true }
+        model.section = .coverage
+        try await shot("coverage-partial-scan", .window("coverage")) { model.snapshot?.isPartial == true }
+        model.setSnapshot(full)
+        model.section = .folders
+        model.openFolder("~/Library")
+        model.selectedFolder = "Caches"
+        try await shot("folders-library", .window("folders")) { model.snapshot?.isPartial == false && model.folderPath == "~/Library" && model.selectedFolder == "Caches" }
+        model.openFolder("~")
+        model.show(owner: "docker", item: "docker/dockerBuildCache")
+        try await shot("owners-docker", .window("owners")) { model.selectedItemID == "docker/dockerBuildCache" }
+        model.show(owner: "docker", item: "docker/dockerUnusedVolumes")
+        try await shot("owners-docker-volumes", .window("owners")) { model.selectedItemID == "docker/dockerUnusedVolumes" }
+        model.show(owner: "downloads", item: "downloads/downloads")
+        model.picks["downloads/downloads"] = ["~/Downloads/Xcode_26.1.xip", "~/Downloads/Docker.dmg"]
+        try await shot("owners-downloads-picked", .window("owners")) { model.selectedItemID == "downloads/downloads" && model.picks["downloads/downloads"]?.count == 2 }
+        model.section = .cleanup
+        model.selected.insert("docker/dockerUnusedImages")
+        try await shot("cleanup-with-picks", .window("cleanup")) { model.selected.contains("docker/dockerUnusedImages") && model.picks["downloads/downloads"]?.count == 2 }
+        model.openPreview()
+        try await shot("sheet-preview", .sheet("preview")) { phase == "preview" }
+        guard case .preview(let plan)? = model.sheet else { throw Failure(description: "sheet-preview: the preview closed") }
+        model.run(plan)
+        // A shorter settle: the demo run reaches its results within seconds.
+        try await shot("sheet-running", .sheet("running"), settle: .milliseconds(300)) { phase == "running" }
+        try await shot("sheet-results", .sheet("results")) { phase == "results" }
+        guard case .results(let run)? = model.sheet else { throw Failure(description: "sheet-results: the results closed") }
+        model.sheet = nil
+        model.section = .history
+        try await shot("history-after-cleanup", .window("history")) { model.history.runs.first?.id == run.id }
+        model.show(owner: "go", item: "go/goModuleCache")
+        try await shot("owners-cleaned-item", .window("owners")) { model.selectedItemID == "go/goModuleCache" && model.actedOn.contains("go/goModuleCache") }
+        model.section = .overview
+        model.setSnapshot(nil)
+        try await shot("welcome", .window("welcome")) { model.snapshot == nil }
+    }
+
+    /// The cleanup sheet's phase in the model, to check against what the sheet shows.
+    private var phase: String? {
+        switch model.sheet {
+        case .preview?: "preview"
+        case .running?: "running"
+        case .results?: "results"
+        case nil: nil
+        }
+    }
+
+    /// Saves `<state><suffix>-<appearance>.png` once `surface` shows and `ready` holds, both for
+    /// `settle`. Throws when that doesn't happen before the deadline or the image can't be saved.
+    func shot(_ state: String, _ surface: Surface, settle: Duration = .milliseconds(500), _ ready: () -> Bool = { true }) async throws {
+        let name = state + suffix
+        let shown = try await waitFor(surface, name, settle: settle, ready)
+        let view = shown.view
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw Failure(description: "\(name): no bitmap for the view") }
         view.cacheDisplay(in: view.bounds, to: rep)
-        let appearance = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"
-        do {
-            try rep.representation(using: .png, properties: [:])?.write(to: folder.appending(path: "\(name)-\(appearance).png"))
-            Self.log("\(name) saved")
-        } catch {
-            Self.log("\(name): \(error.localizedDescription)")
+        // The image must be of the screen that was checked.
+        guard case .success(let after) = check(surface), after.view === view, ready() else { throw Failure(description: "\(name): the screen changed while it was captured") }
+        guard rep.pixelsWide > 0, rep.pixelsHigh > 0, let png = rep.representation(using: .png, properties: [:]), !png.isEmpty else {
+            throw Failure(description: "\(name): couldn't make a PNG")
         }
+        let file = folder.appending(path: "\(name)-\(shown.appearance).png")
+        do {
+            try png.write(to: file, options: .withoutOverwriting)
+        } catch {
+            throw Failure(description: "\(name): couldn't save \(file.lastPathComponent) (\(error.localizedDescription))")
+        }
+        Self.log("\(file.lastPathComponent) saved")
+    }
+
+    /// Waits until `surface` shows and `ready` holds, and both have held for `settle`.
+    private func waitFor(_ surface: Surface, _ name: String, settle: Duration, _ ready: () -> Bool) async throws -> Shown {
+        let clock = ContinuousClock(), deadline = clock.now + Self.deadline
+        var since: ContinuousClock.Instant?
+        while true {
+            let problem: String
+            switch check(surface) {
+            case .success(let shown) where ready():
+                if let since, since.duration(to: clock.now) >= settle { return shown }
+                since = since ?? clock.now
+                problem = "it didn't stay on screen"
+            case .success:
+                since = nil
+                problem = "the app isn't in the state this shot shows"
+            case .failure(let failure):
+                since = nil
+                problem = failure.description
+            }
+            guard clock.now < deadline else { throw Failure(description: "\(name): \(problem) after \(Self.deadline)") }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    /// The view showing `surface` now, with its appearance, or why it isn't showing.
+    private func check(_ surface: Surface) -> Result<Shown, Failure> {
+        func fail(_ problem: String) -> Result<Shown, Failure> { .failure(Failure(description: problem)) }
+        guard window.isVisible, let content = window.contentView else { return fail("the main window isn't showing") }
+        guard content.bounds.size == size else { return fail("the window's content is \(content.bounds.size), not \(size)") }
+        let host: NSWindow, hostSize: CGSize
+        switch surface {
+        case .window:
+            guard window.attachedSheet == nil else { return fail("a sheet is still attached") }
+            host = window
+            hostSize = size
+        case .sheet:
+            guard let sheet = window.attachedSheet else { return fail("missing attached sheet") }
+            host = sheet
+            hostSize = RootView.sheetSize
+        }
+        guard host.isVisible, let view = host.contentView else { return fail("missing view") }
+        guard view.bounds.size == hostSize else { return fail("the sheet's content is \(view.bounds.size), not \(hostSize)") }
+        let found = Self.markers(in: view)
+        let expected: Set<String>, unexpected: Set<String>
+        switch surface {
+        case .window(let root, let also):
+            expected = also.union([root])
+            unexpected = found.intersection(Self.roots).subtracting([root])
+        case .sheet(let marker):
+            expected = [marker]
+            unexpected = found.subtracting(expected)
+        }
+        guard expected.isSubset(of: found), unexpected.isEmpty else { return fail("showing \(found.sorted()), expected \(expected.sorted())") }
+        let match = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
+        let drawn: String? = match == .darkAqua ? "dark" : match == .aqua ? "light" : nil
+        guard let drawn, appearance == nil || drawn == appearance else { return fail("drawn in \(drawn ?? "an unknown") appearance, not \(appearance ?? "light or dark")") }
+        return .success((view, drawn))
+    }
+
+    /// The names of the markers on screen in `view`.
+    private static func markers(in view: NSView) -> Set<String> {
+        var found = Set<String>(), views = [view]
+        while let v = views.popLast() {
+            if let marker = v as? SnapshotMarkerView, marker.window === view.window, !marker.isHiddenOrHasHiddenAncestor { found.insert(marker.name) }
+            views += v.subviews
+        }
+        return found
     }
 }

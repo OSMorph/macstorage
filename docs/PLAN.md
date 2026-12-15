@@ -1,10 +1,10 @@
 # macstorage: plan
 
-Status: **M0 done; M1 (UI/UX design) reviewed over five rounds; first implementation in progress on the `app` branch.** Checking the release on a managed (MDM) Mac is deferred until the app is worth installing there. Personal project, shared publicly with no support commitment (see "Repository").
+Status: **M0 done. M1 (UI/UX design) settled over five review rounds. A first implementation of M2–M5 is tagged as 0.1.0 to 0.1.2. R1, cleanup receipts with free-space readings (proposed 0.2.0), is being implemented and isn't released.** Checking the app on a managed (MDM) Mac is still deferred. Personal project, shared publicly with no support commitment (see "Repository").
 
 ## Goal
 
-A native macOS app for developer Macs that answers "where did my disk go?" in more detail than System Settings, which lumps most of it into "System Data" and "Developer". It shows who owns each chunk of space (which tool, which project), how much you would really get back, and whether it's safe to remove. It can then clean up, after showing exactly what it will delete.
+A native macOS app for developer Macs that answers "where did my disk go?" in more detail than System Settings, which lumps most of it into "System Data" and "Developer". It shows which tool or project owns each item, estimates how much could be removed and explains the risks. It can then clean up, after showing exactly what it will delete.
 
 No LLM or network calls at runtime. All recommendations come from built-in rules.
 
@@ -33,7 +33,7 @@ The app is installed by downloading it from GitHub Releases, and it has to work 
 |---|---|---|
 | Cost | $0 | $99/year Apple Developer Program |
 | First launch of each download | One `xattr` command, or "Open Anyway" | Just opens |
-| Full Disk Access survives updates | Expected (same certificate). *Verified in M0.* | Yes |
+| Full Disk Access survives updates | Expected (same certificate). Not yet verified. | Yes |
 | Risk on a managed Mac | MDM or a security agent may block apps that aren't notarized | Lowest. An allowlist that only trusts certain developers could still block it. |
 
 Option A comes first. If it's blocked, or the per-update step gets annoying, switch to B. Only the CI signing step changes. If both are blocked, the fallback is building on the Mac itself with Xcode, since a locally built app isn't quarantined.
@@ -47,27 +47,33 @@ Other constraints:
 
 One repository with three layers:
 
-1. **`StorageCore`**, a Swift package of pure logic. It holds the data model (items, owners, tiers), the parsers for each tool's output, the recommendation rules, the size math (combining overlapping numbers), snapshot diffing and growth analysis, and cleanup-plan building. It has no macOS-only APIs, so it **builds and tests on Linux** against anonymized output fixtures captured on a real Mac.
-2. **`StorageMac`**, a macOS-only package. It walks the filesystem with APFS-aware sizing, queries volumes and snapshots, locates and runs tool commands (fixed argument lists, no shell, timeouts), moves files to the Trash, and holds the SQLite history store.
-3. **`MacStorage.app`**, the SwiftUI interface. The Xcode project is generated from a `project.yml` by XcodeGen, so the project file is plain text and editable without a Mac.
+1. **`StorageCore`**, a library of pure logic. It holds the data model (items, owners, tiers), the parsers for each tool's output, the recommendation rules, the size math (combining overlapping numbers), scan comparison and the forecast, cleanup-plan building, and the run record with its receipt text. It has no macOS-only APIs, so it **builds and tests on Linux** against synthetic output fixtures, listed with their source format in `Tests/StorageCoreTests/Fixtures/README.md`.
+2. **`StorageMac`**, a macOS-only library. It walks the filesystem with APFS-aware sizing, measures volumes, locates and runs tool commands (fixed argument lists, no shell, timeouts), runs cleanup steps, moves files to the Trash, reads free space, and holds the JSON history store.
+3. **`MacStorage`**, the SwiftUI app. All three are targets of one SwiftPM package (`Package.swift`). There's no Xcode project. `scripts/bundle-app.sh` wraps the built executable into `MacStorage.app`.
 
-Data stays local in `~/Library/Application Support/macstorage/`. The app makes no network requests.
+Data stays local in `~/Library/Application Support/macstorage/`, as JSON written atomically:
+- `latest-scan.json`: the last detailed scan.
+- `history.json`: scan summaries and a compact copy of each cleanup run.
+- `Runs/<id>.json`: each run in full, the authoritative record. A run is journaled here before each step, so a run interrupted by a quit or crash is recovered on the next launch.
+- `Receipts/`: each run's plain-text receipt, written from the full record.
+
+The app makes no network requests.
 
 ## How sizes are measured
 
-Each item carries two numbers: **on disk** (what the filesystem allocates) and **reclaimable** (what you'd actually get back), plus a confidence level (exact, estimate, or unknown) and a note when the two disagree.
+Each item carries two numbers: **on disk** and **reclaimable** (an estimate of what removing it would give back), each exact, a bound (≥ or ≤) or not measured, plus a note when the two disagree.
 
 **Filesystem walk**
-- Fast enumeration (`getattrlistbulk`/fts) using the allocated size, not the logical size. Sparse VM disks look huge by logical size.
-- Hard links are counted once per inode.
-- APFS clones: the private (non-shared) size attribute (`ATTR_CMNEXT_PRIVATESIZE`) keeps cloned copies (worktrees, Xcode, `cp -c`) from counting twice. *Verified in M0.* Without it, clone-heavy folders get an "estimate" confidence.
-- The walk doesn't follow symlinks and doesn't leave the Data volume. Tool-owned areas such as `/nix/store` and VM disk images aren't walked file by file. Their tool provides the numbers.
+- For a walked folder, on disk is the **allocated** size and reclaimable is the **private** size. Allocated counts every block the folder's files use, including blocks shared with APFS clones (worktrees, Xcode, `cp -c`). Private counts only blocks no clone shares (`ATTR_CMNEXT_PRIVATESIZE`, *verified in M0*), so deleting one of two clones isn't counted as freeing both. Logical size isn't used: sparse VM disks look huge by it.
+- A hard-linked file counts once within each folder measured.
+- A walk that runs out of time or meets unreadable files gives a lower bound (≥), not an exact size.
+- The walk doesn't follow symlinks and doesn't leave the volume it starts on. Tool-owned areas such as `/nix/store` and VM disk images aren't walked file by file. Their tool provides the numbers.
 
 **Volume level**
-- Container and volume layout: the sealed system volume vs the Data volume, plus the Nix, Preboot and VM volumes.
-- Free space as reported vs "available for important use", with the difference shown as purgeable.
-- Local snapshots (`tmutil listlocalsnapshots`, `diskutil apfs listSnapshots`) shown as their own bucket, because space they hold doesn't appear in any folder.
-- An "Unexplained" bucket for space used minus space attributed, so the gap is visible instead of hidden.
+- Each volume is measured on its own. The macOS volumes (System, Preboot, VM, Update) and a separate `/nix` volume report their own used space, not the whole APFS container's. Scans saved by 0.1.0 read the container instead, so those sizes show as not measured.
+- Free space is the ordinary available capacity on `/`. Purgeable is "available for important use" minus that.
+- The disk bar shows space by owner kind, then "Not attributed yet" (Data volume used minus what owners account for), "Other volumes" and free space, so the gap is visible instead of hidden.
+- Local snapshots as their own bucket (`tmutil listlocalsnapshots`, `diskutil apfs listSnapshots`) are **proposed, not built**. Space they hold doesn't appear in any folder, but it isn't yet known how much of it a non-admin app can see.
 
 **What each tool reports.** The paths and commands below are expectations. M0 checks each one on a real Mac before it's relied on.
 
@@ -87,7 +93,7 @@ Each item carries two numbers: **on disk** (what the filesystem allocates) and *
 
 **Container engines that aren't running.** The app doesn't start them on its own. It shows the VM disk's allocated size with "start the engine to see inside" and a button to do it. Several engines installed side by side is itself a finding: each has its own VM disk, probably holding copies of the same images.
 
-**VM disks don't shrink on their own.** Pruning inside the VM frees space inside the VM, not on the Mac. Each engine gets a rule that explains how to actually get the space back (compact, reclaim or recreate the disk, depending on the engine; *details verified per engine in M0*), and the preview says so plainly.
+**Space inside a VM may stay in its disk file.** Pruning inside the VM removes data inside the VM. Whether and when the disk file on the Mac gets smaller depends on the engine and its settings. The app reports these reductions as inside container VMs and doesn't promise that the disk file shrinks later. How to get the space back per engine (compact, trim or recreate the disk) is not yet verified.
 
 ## Recommendation tiers
 
@@ -102,10 +108,10 @@ Every item shows the rule that matched, why, how it gets rebuilt if that's relev
 
 ## The interface
 
-- **Overview:** disk bar (used, free, purgeable, snapshots), the largest owners ranked with their on-disk and reclaimable numbers, "changes since last scan", and the reclaimable total split by tier.
+- **Overview:** the disk figures dated to their scan, the disk bar (by owner kind, not attributed yet, free) with purgeable space, the largest owners ranked with their on-disk and reclaimable numbers, the reclaimable estimate per tier with each destination kept apart, and a days-until-full forecast once there are four weeks of scans. "Since the last scan" is planned (R5).
 - **By owner** (main view): a treemap of owners, then items, next to a sortable drill-down list (Table/OutlineGroup). Selecting something shows a detail pane with the sizes, confidence, explanation, recommendation, command, and a "Reveal in Finder" button.
 - **By folder:** the same treemap and list over the real folder layout, for anything the owner view doesn't explain.
-- **History:** charts of growth over time per owner, and a per-scan diff.
+- **History:** a chart of space used per scan, for the whole disk or one owner, broken where an owner wasn't measured. A per-owner comparison between two picked scans, the forecast, and every cleanup with its receipt.
 - **Cleanup:** the selection, then the preview, then the run log (see below).
 - **Scan coverage:** what was scanned, what couldn't be read (permissions, engine not running), and how long each part took.
 
@@ -117,27 +123,45 @@ The treemap is drawn with SwiftUI `Canvas` using a squarified layout. Flat colle
 2. **Preview.** This step is required and can't be skipped. It lists every action:
    - what gets removed (each image, path, generation or simulator, not just a total)
    - how (the exact tool command with its full arguments, or "Move to Trash")
-   - the expected space freed and how confident that estimate is
-   - the tier, plus warnings ("VM disk won't shrink until compacted", "needs admin: copy this command", "container engine must be running")
+   - the expected reduction and its bound (exact, ≥, ≤, or "Mixed estimates" when bounds point both ways), per destination and never added across destinations
+   - the tier, plus warnings ("Space inside a VM may stay in its disk file on your Mac", "Moved items still take space until they're deleted")
    - where the tool has a dry run (`brew cleanup -n`, `nix-store --gc --print-dead`), the preview is built from it. Otherwise the app lists the targets itself (for example the exact image IDs `docker image prune` would remove).
-3. **Confirm.** One more prompt that shows the total and counts each type of action.
-4. **Run.** Steps run one at a time with live output, can be cancelled between steps, and stop on the first failure.
-5. **Verify.** The affected owners are measured again, and the app reports **predicted vs actually freed**.
-6. **Log.** Every cleanup is saved with its preview, commands, output and result, so it can be reviewed later.
+   - actions the app can't bind to an approved list, irreversible deletes and anything needing admin aren't part of the plan. Their item shows a command to copy instead.
+3. **Confirm.** The preview is the confirmation. Its footer stays in view while the list scrolls. **Run** starts the steps, and is only enabled once the checkbox for files the user picked is ticked, when there are any. Cancel runs nothing.
+4. **Run.** Steps run one at a time with each step's status shown. Before each step the app checks its list again and skips the step if something changed. The run is journaled before each step, and if that save fails no further step starts. **Stop after this step** lets the current step finish with its real outcome. A failed or partly successful step stops the run.
+5. **Results.** Four separate observations, never added together and never used to explain one another. Free space comes first because only it can show whether free space on the Mac rose. Example:
 
-Safety rules: no `rm -rf` on user data, files only go to the Trash, commands run as fixed argument lists with no shell, never as root, and items are re-checked just before running (for example, is this image still unused?).
+   | Observation | Example | What it means and doesn't |
+   |---|---|---|
+   | Free space on your Mac | Rose by 3.0 GB (24.0 GB before · 27.0 GB after) | Read once just before the first step and once after the last, however the run ended. Other activity on the Mac changes it too, so the app says it can't tell how much came from the cleanup. |
+   | Mac tool measurements | 5.0 GB reduction | Measured after each step, in the area that step cleaned. Some steps are measured across a wider scope, stated beside the step ("Measured across the whole /nix volume"). |
+   | Moved to the Trash | 8.0 GB moved | Moved items still take space until they're deleted. |
+   | Inside container VMs | 12.0 GB reduction | Measured inside the engine. The VM's disk file on the Mac may keep that space. |
+
+   The app doesn't compare the 3.0 GB rise with the other three figures or compute a gap between them. The change is calculated from bytes before rounding. The two displayed readings are rounded separately, so subtracting them can give a different result. Each destination also shows what the preview predicted for the steps that ran. "No steps ran", "Nothing removed" for skipped steps, "Failed · effect unknown", "Not re-measured" and "0 bytes measured reduction" stay distinct. When only some steps have readings, the measured part is shown with the number of steps without one. A missing reading is "not measured", never zero, and a run whose app quit mid-step has no after reading. Skipped steps, left-alone targets, problems and estimate markers stay visible.
+
+   **Later deletion from the Trash** is its own event with its own date and free-space pair, after a separate confirmation in which the user's own picked files are left out unless ticked. Continuing the example: "Deleted later from the Trash · 6.0 GB", that event's own before and after readings with the same caveat, and "2.0 GB remaining in this record". The remaining figure lists entries the record still holds, at their sizes when moved. Finder may have moved them, and sizes at deletion may differ. Entries the app couldn't verify or delete stay on record. The run's own four observations never change.
+6. **Log.** One run record drives Results, History and the receipt, so they say the same thing. It holds every step's outcome, approved targets, the commands actually run, problems, Trash moves, free-space readings and later deletions. History keeps a compact copy, and the full record and receipt file keep every target. When only the compact copy survives, the receipt says "Partial receipt. The full list isn't available."
+
+None of these figures is a promise that space will come back, or when. Free-space readings are recorded, not attributed.
+
+The app never runs as root. It runs commands with fixed argument lists and no shell, checks the approved scope again before each step and sends picked files to the Trash. Only a separate confirmation allows permanent deletion of those files.
 
 ## History and insights
 
-Every scan is saved to SQLite: volume stats, owner totals, and every item above a size threshold (default 100 MB), plus all items the tools reported. Scans run when the app launches or on demand in v1. Background scans come later.
+Scans run only when asked (Scan this Mac, Scan again). At launch the app opens the last saved scan. The last complete scan is kept in full in `latest-scan.json`. Every complete scan adds a summary to `history.json`: disk used and free, each owner's total, and owners explicitly marked unmeasured, which appear as gaps in charts. An absent owner still counts as zero in this version. A stopped scan isn't saved. Background scans come later.
 
-Insights to try (keep the ones that prove useful):
-- **What changed:** new, grown, shrunk and removed items since the last scan, last week, or any date you pick.
+Built so far:
+- **What changed per owner** between any two saved scans, with a note when a recorded event in that interval explains it.
+- **Charts** of space used per scan, for the whole disk or one owner.
+- **Days until full**, from the trend over the last five scans, once they span four weeks and usage is growing.
+
+Insights still to try (keep the ones that prove useful):
+- **What changed per item:** new, grown, shrunk and removed items (planned, R5).
 - **Growth rate per owner** ("untagged container images: +18 GB/week"), with recurring offenders pointed out.
-- **Days until full** at the current growth rate.
-- **Space that comes back:** items cleaned that grow back within days (rebuildable caches). Cleaning them gives only temporary relief, and the app says so.
+- **Space that comes back:** items cleaned that grow back within days (rebuildable caches). Cleaning them gives only temporary relief, and the app says so (planned for five caches, R2).
 - **Build-up patterns:** for example "12 new dated worktrees of one repo this month", or "test-image builds leave about N untagged images a day", which suggests a regular prune or a change to how builds are run.
-- **Did cleanup help:** each cleanup's freed space against how fast it was used up again.
+- **Did cleanup help:** each cleanup's measured reductions against how fast that space was used again. Long-term savings and attribution stay open.
 
 ## Milestones
 
@@ -171,33 +195,46 @@ Result: an updated plan with the paths, commands and distribution option confirm
 - **One run record** drives the results, the receipt and History. It's written as soon as a run ends, leads each step with its outcome (DONE / SKIPPED / NOT RUN / FAILED), separates planned from executed actions, lists exact paths, and records a later Trash deletion as its own event. Stopping lets the current step finish with its real outcome.
 - **Honest states:** "Unknown", "Not measured", "0 bytes" and "Cleaned today" are distinct; sizes measured before a cleanup are labelled as such; partial totals (no Full Disk Access, a stopped first scan) say so.
 
-**Implementation choices that differ from the first draft:** history is stored as JSON in Application Support (a handful of scan summaries and runs doesn't need SQLite), and the app is built with SwiftPM plus the bundle script from M0 instead of XcodeGen. CI builds a universal app, runs it with `--demo --snapshots` to capture every screen in both appearances for QA, and signs it.
+**Implementation choices that differ from the first draft:** history is stored as JSON in Application Support (a handful of scan summaries and runs doesn't need SQLite), and the app is built with SwiftPM plus the bundle script from M0 instead of XcodeGen. CI builds a universal app, runs it with `--demo --snapshots` to capture every screen in both appearances for QA, and signs it. From R1 the three destinations are named for what each step observably does (removed by Mac tools, moved to the Trash, removed inside container VMs), and free space on the Mac is recorded separately. A step's reduction doesn't by itself mean free space rose right away.
 
 **M2: Scanner and folder view**
-- Package skeleton, XcodeGen project, CI (Linux: `StorageCore` tests; macOS runner: build plus all tests), and a tag-triggered release job that signs (and, with option B, notarizes) the app, zips it and publishes it to GitHub Releases.
-- An About window that shows the version and commit, so it's clear which build is installed.
+- SwiftPM package skeleton, the bundle script, CI (Linux: `StorageCore` tests; macOS runner: build plus all tests and the demo screenshot tour), and a tag-triggered release job that signs the app (notarization only with option B, not built), zips it with a checksum and publishes it to GitHub Releases as a prerelease.
+- An About window that shows the version and build number, so it's clear which build is installed. The commit is stored in the bundle but not shown.
 - Volume overview, APFS-aware walk, folder treemap and list, scan coverage report.
 
 **M3: Owners and recommendations**
 - One provider per tool from the table, matching rules, tiers, detail pane with commands to copy. Fixture-based tests for every parser and rule.
 
 **M4: History**
-- SQLite store, diffs, growth charts, the insights above.
+- JSON store, per-owner comparison between scans, growth charts and the days-until-full forecast. The other insights above remain to try.
 
 **M5: Cleanup**
 - Selection, preview, confirm, run, verify and log, as described above, starting with the Safe tier and adding the others once that flow has proven itself.
 
-**Before relying on it on a managed Mac:** repeat the M0 install and Full Disk Access checks there, then pick option A or B.
+**Releases after M5.** Each is usable without the later ones. R1 cleanup receipts with free-space readings (proposed 0.2.0, in progress). Then proposed: R2 caches that grew back, R3 a reviewed diagnostics export, R4 direct Nix roots, R5 "Since the last scan".
+
+**R1 evidence so far.** Written, not yet run in CI: Core tests for the run summary and receipt wording (`RunSummaryTests`), and Mac tests for when free space is read around a run, a stop, a refused journal and a later Trash deletion. The app records a later Trash deletion with its own readings. The screenshot checks require all 27 demo states at both window sizes in light and dark mode. Negative checks cover a missing sheet, a missing PNG and an unreadable PNG. Build and visual verification are pending.
+
+**Evidence sources.** Recorded behavior on a real Mac comes only from the M0 report (one unmanaged Mac). A CI run on Linux and macOS runners is the evidence that a revision builds and its tests pass. Demo screenshots show the interface with synthetic data. Neither shows signing, installation, permissions or tool behavior on a real Mac.
+
+**Unverified on a real Mac**
+- Opening a browser download through Finder and "Open Anyway". M0 checked only that a `curl` download opens and that a browser download is refused.
+- Installing and opening on a managed Mac, including whether its policy allows "Open Anyway".
+- Whether Full Disk Access survives an update signed with the same certificate.
+- Free-space readings: how much APFS accounting delays, VM trimming and other writers move them, and when Finder finishes a Trash deletion.
+- Real cleanup effects for each tool, and how each engine's VM disk file responds to pruning.
 
 **Later**
 - Background scans (login item or LaunchAgent), low-space notifications, menu-bar extra showing free space and the biggest recent growth.
+- Local snapshot inventory (proposed above), once non-admin coverage is known.
+- Deferred: VM disk file readings per engine, exclusive Nix closure sizes and container image graphs. Not planned: attributing a free-space change to individual steps or bytes.
 
 ## Development without a Mac at hand
 
-- Most of the logic (parsers, rules, math, diffing, planning, anonymizing) is pure Swift, built and tested on Linux, using fixtures captured on a real Mac.
+- Most of the logic (parsers, rules, math, diffing, planning, anonymizing) is pure Swift, built and tested on Linux, using synthetic fixtures.
 - macOS CI runners compile the full app and run all tests on every push.
 - To try a change on a Mac: push a `v*` tag (or `probe-v*` in M0), wait for the release job, download the zip from GitHub Releases, move the app to `/Applications`, remove the quarantine mark (option A only), and open it. No Xcode needed on the Mac. Builds from any branch are also downloadable from the CI run's artifacts, signed the same way.
-- Problems that only show up on a real Mac come back as an anonymized "Export diagnostics" report from the app, which becomes a new test fixture.
+- Problems that only show up on a real Mac are to come back as an anonymized "Export diagnostics" report from the app, reviewed before a minimal excerpt becomes a test fixture. The app has no such export yet (planned, R3). Only the M0 probe has one.
 
 ## Repository
 
@@ -210,7 +247,7 @@ Nothing in the repository, its CI logs or its releases should identify the perso
 
 - Commits use the GitHub no-reply address of the repository owner, with UTC timestamps.
 - The signing certificate has a generic name (`macstorage self-signed`).
-- Reports from a real Mac are anonymized inside the app before they're shown or saved: home path and username, host and computer names, emails, URLs, IP addresses, UUIDs, volume names, git remotes, container image/container/volume names, and every folder name under the home folder that isn't a well-known tool or system name are replaced with stable placeholders such as `dir-12` or `image-3`. Shapes are kept (for example a dated suffix `dir-4-20261006`), so they're still useful as fixtures. Extra words (an employer's name, say) can be added to the redaction list, and the report is reviewed before it's saved.
+- Reports from a real Mac (so far only the M0 probe's) are anonymized inside the app before they're shown or saved: home path and username, host and computer names, emails, URLs, IP addresses, UUIDs, volume names, git remotes, container image/container/volume names, and every folder name under the home folder that isn't a well-known tool or system name are replaced with stable placeholders such as `dir-12` or `image-3`. Shapes are kept (for example a dated suffix `dir-4-20261006`), so they're still useful as fixtures. Extra words (an employer's name, say) can be added to the redaction list, and the report is reviewed before it's saved.
 - Raw, unscrubbed output never leaves the Mac and is never committed.
 
 ## Open questions

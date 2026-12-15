@@ -30,6 +30,15 @@ public struct CleanupStep: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+private extension Array where Element == CleanupStep {
+    /// Opposing bounds do not establish a total.
+    var combinedEstimate: String? {
+        let prefixes = Set(map(\.boundPrefix))
+        if prefixes.contains("≤ ") && prefixes.contains("≥ ") { return nil }
+        return (prefixes.contains("≤ ") ? "≤ " : prefixes.contains("≥ ") ? "≥ " : "") + ByteFormat.string(map(\.expectedBytes).reduce(0, +))
+    }
+}
+
 /// What the user is asked to approve. Built only from what the rules allow.
 public struct CleanupPlan: Codable, Equatable, Sendable {
     public var steps: [CleanupStep]
@@ -60,17 +69,8 @@ public struct CleanupPlan: Codable, Equatable, Sendable {
         self.previewTime = previewTime
     }
 
-    public func expected(_ d: Destination) -> Int64 {
-        steps.filter { $0.destination == d }.map(\.expectedBytes).reduce(0, +)
-    }
-
-    /// A destination's expected total with its bound: "≤" if any part is an upper bound,
-    /// otherwise "≥" if any part is a lower bound.
-    public func expectedText(_ d: Destination) -> String {
-        let prefixes = Set(steps.filter { $0.destination == d }.map(\.boundPrefix))
-        let prefix = prefixes.contains("≤ ") ? "≤ " : prefixes.contains("≥ ") ? "≥ " : ""
-        return prefix + ByteFormat.string(expected(d))
-    }
+    /// A destination's expected total with its bound ("≤ 7.5 GB"), or "Mixed estimates".
+    public func expectedText(_ d: Destination) -> String { steps.filter { $0.destination == d }.combinedEstimate ?? "Mixed estimates" }
 
     /// Steps holding files the user picked themselves. They need an extra confirmation.
     public var pickedSteps: [CleanupStep] { steps.filter { $0.item.tier == .review } }
@@ -149,6 +149,51 @@ extension Array where Element == TrashEntry {
     }
 }
 
+/// Free space on the Mac's own disk, read once before and once after a cleanup run or a
+/// later deletion from the Trash. nil is a reading that failed or wasn't taken; 0 is a real
+/// reading. The change includes everything else happening on the Mac at the time.
+public struct FreeSpace: Codable, Equatable, Sendable {
+    public var before: Int64?
+    public var after: Int64?
+
+    public init(before: Int64?, after: Int64?) {
+        self.before = before
+        self.after = after
+    }
+
+    /// after − before, when both were read.
+    public var change: Int64? {
+        guard let before = Self.reading(self.before), let after = Self.reading(self.after) else { return nil }
+        return after - before
+    }
+
+    /// "Free space on your Mac rose by 3.0 GB", "… fell by …", "… was unchanged", or
+    /// "Free space change wasn't measured" when either reading is missing.
+    public var headline: String {
+        guard let change else { return "Free space change wasn't measured" }
+        if change == 0 { return "Free space on your Mac was unchanged" }
+        return "Free space on your Mac \(change > 0 ? "rose" : "fell") by \(ByteFormat.string(abs(change)))"
+    }
+
+    /// "24.0 GB before · 27.0 GB after", a single reading in its place ("24.0 GB before ·
+    /// not measured after"), or nil when neither was read.
+    public var readingsText: String? {
+        let readings = [(Self.reading(before), "before"), (Self.reading(after), "after")]
+        guard readings.contains(where: { $0.0 != nil }) else { return nil }
+        return readings
+            .map { reading, when in reading.map { "\(ByteFormat.string($0)) \(when)" } ?? "not measured \(when)" }
+            .joined(separator: " · ")
+    }
+
+    /// Said with every measured change, whatever its size: the readings can't attribute it.
+    func caveat(cause: String) -> String? {
+        change.map { _ in "Other activity on this Mac affects free space. We can't tell how much of the change came from \(cause)." }
+    }
+
+    /// A negative reading isn't one.
+    private static func reading(_ bytes: Int64?) -> Int64? { bytes.flatMap { $0 >= 0 ? $0 : nil } }
+}
+
 /// The single record of a cleanup run. Results, the receipt and History all read it.
 public struct RunRecord: Codable, Equatable, Identifiable, Sendable {
     public struct StepResult: Codable, Equatable, Sendable {
@@ -179,24 +224,69 @@ public struct RunRecord: Codable, Equatable, Identifiable, Sendable {
             trashed = try c.decode([TrashEntry].self, forKey: .trashed)
             leftAlone = try c.decodeIfPresent([String].self, forKey: .leftAlone) ?? []
         }
+
+        /// "Done", "Partly done", "Partly done (some left alone)", "Skipped", "Not run" or "Failed".
+        public var outcomeLabel: String {
+            switch outcome {
+            case .done: leftAlone.isEmpty ? "Done" : "Partly done (some left alone)"
+            case .partial: "Partly done"
+            case .skipped: "Skipped"
+            case .notRun: "Not run"
+            case .failed: "Failed"
+            }
+        }
+
+        /// What the step did to space, beside its prediction: "2.9 GB measured reduction ·
+        /// predicted 3.0 GB", "Not re-measured · …", "8.0 GB moved · …" (what actually went
+        /// to the Trash), "Effect unknown · …" for a failure, "Nothing removed" or "Not started".
+        public var effectText: String {
+            let predicted = "predicted \(step.expectedText)"
+            switch outcome {
+            case .skipped: return "Nothing removed"
+            case .notRun: return "Not started"
+            case .failed: return "Effect unknown · \(predicted)"
+            case .done(let measured), .partial(let measured, _):
+                if step.destination == .trash { return "\(trashed.bytesText) moved · \(predicted)" }
+                return (measured.map { "\(ByteFormat.string($0)) measured reduction" } ?? "Not re-measured") + " · \(predicted)"
+            }
+        }
+
+        /// What a measured reduction covers when it's wider than the step's own targets:
+        /// "Measured across the whole /nix volume".
+        public var scopeText: String? {
+            outcome.measured == nil || step.destination == .trash ? nil : step.item.kind.measurementScope
+        }
+
+        var isFailed: Bool { if case .failed = outcome { true } else { false } }
     }
 
-    /// Permanently deleting some of this run's Trash entries, after the run.
+    /// Permanently deleting some of this run's Trash entries, after the run. Its own event,
+    /// with its own date and free-space readings: it never changes what the run reported.
     public struct TrashDeletion: Codable, Equatable, Sendable {
         public var date: Date
+        /// The entries deleted, with their sizes when deleted (which may differ from when moved).
         public var deleted: [TrashEntry]
-        /// Entries the app refused to delete (moved, replaced or restored since).
+        /// Entries the app couldn't verify or delete.
         public var refused: [String]
+        public var freeSpace: FreeSpace?
 
-        public init(date: Date, deleted: [TrashEntry], refused: [String]) {
+        public init(date: Date, deleted: [TrashEntry], refused: [String], freeSpace: FreeSpace? = nil) {
             self.date = date
             self.deleted = deleted
             self.refused = refused
+            self.freeSpace = freeSpace
         }
 
-        public var bytes: Int64 { deleted.map(\.bytes).reduce(0, +) }
-        public var isEstimate: Bool { deleted.contains(where: \.isEstimate) }
         public var includedPickedFiles: Bool { deleted.contains(where: \.picked) }
+
+        /// "Deleted later from the Trash · 6.0 GB", or "Nothing deleted later from the Trash".
+        public var title: String {
+            deleted.isEmpty ? "Nothing deleted later from the Trash" : "Deleted later from the Trash · \(deleted.bytesText)"
+        }
+
+        /// Free space read for this deletion alone; a record without readings has two missing ones.
+        public var freeSpaceReadings: FreeSpace { freeSpace ?? FreeSpace(before: nil, after: nil) }
+        public var freeSpaceCaveat: String? { freeSpaceReadings.caveat(cause: "this deletion") }
     }
 
     public var id: UUID
@@ -204,6 +294,9 @@ public struct RunRecord: Codable, Equatable, Identifiable, Sendable {
     public var finished: Date
     public var steps: [StepResult]
     public var trashDeletions: [TrashDeletion]
+    /// Read before the first step and after the last. A journal written before a step has
+    /// only `before`; records saved before 0.2.0 have none.
+    public var freeSpace: FreeSpace?
     /// True for the compact copy History keeps (target lists and commands shortened).
     /// The full record is stored separately.
     public var isCompact: Bool {
@@ -212,12 +305,13 @@ public struct RunRecord: Codable, Equatable, Identifiable, Sendable {
     }
     private var compact: Bool?
 
-    public init(id: UUID = UUID(), started: Date, finished: Date, steps: [StepResult], trashDeletions: [TrashDeletion] = []) {
+    public init(id: UUID = UUID(), started: Date, finished: Date, steps: [StepResult], trashDeletions: [TrashDeletion] = [], freeSpace: FreeSpace? = nil) {
         self.id = id
         self.started = started
         self.finished = finished
         self.steps = steps
         self.trashDeletions = trashDeletions
+        self.freeSpace = freeSpace
     }
 
     /// Steps that removed everything approved.
@@ -240,94 +334,147 @@ public struct RunRecord: Codable, Equatable, Identifiable, Sendable {
             + (notRun > 0 ? ", \(notRun) not run" : "") + "."
     }
 
-    /// Re-measured bytes freed per destination.
-    public func freed(_ d: Destination) -> Int64 {
-        steps.filter { $0.step.destination == d }.compactMap(\.outcome.measured).reduce(0, +)
-    }
-
-    /// Predicted bytes for steps that ran but couldn't be re-measured.
-    public func unmeasured(_ d: Destination) -> Int64 {
-        steps.filter { $0.step.destination == d && $0.outcome.didRun && $0.outcome.measured == nil }.map(\.step.expectedBytes).reduce(0, +)
-    }
-
-    /// Steps in a destination that ran but couldn't be re-measured.
-    public func unmeasuredCount(_ d: Destination) -> Int {
-        steps.filter { $0.step.destination == d && $0.outcome.didRun && $0.outcome.measured == nil }.count
-    }
-
-    /// What the preview predicted for the steps that ran, with its bound ("≤ 21.5 GB").
-    public func predictedText(_ d: Destination) -> String {
-        let ran = steps.filter { $0.step.destination == d && $0.outcome.didRun }.map(\.step)
-        let prefixes = Set(ran.map(\.boundPrefix))
-        return (prefixes.contains("≤ ") ? "≤ " : prefixes.contains("≥ ") ? "≥ " : "") + ByteFormat.string(predicted(d))
-    }
-
-    /// What the preview predicted for the steps that ran, per destination.
-    public func predicted(_ d: Destination) -> Int64 {
-        steps.filter { $0.step.destination == d && $0.outcome.didRun }.map(\.step.expectedBytes).reduce(0, +)
-    }
-
     /// Everything this run put in the Trash, the user's own files first.
     public var trashed: [TrashEntry] {
         steps.flatMap(\.trashed).sorted { $0.picked && !$1.picked }
     }
 
-    public var deletedFromTrash: Int64 { trashDeletions.map(\.bytes).reduce(0, +) }
-    /// True when part of what was deleted from the Trash couldn't be measured.
-    public var deletedFromTrashIsEstimate: Bool { trashDeletions.contains(where: \.isEstimate) }
-
-    /// What a run freed in a destination, never overstating what's known: exact measured
-    /// bytes as is; "≥" only over measured bytes when some steps couldn't be re-measured;
-    /// "≈" for sizes deleted from the Trash that couldn't be measured; "Not re-measured"
-    /// when nothing was.
-    public func freedText(_ d: Destination) -> String {
-        let deleted = d == .mac ? trashDeletions.flatMap(\.deleted) : []
-        let exact = freed(d) + deleted.filter { !$0.isEstimate }.map(\.bytes).reduce(0, +)
-        let estimates = deleted.filter(\.isEstimate), estimated = estimates.map(\.bytes).reduce(0, +)
-        let unmeasured = unmeasuredCount(d) > 0
-        var parts: [String] = []
-        if exact > 0 || (estimates.isEmpty && !unmeasured) { parts.append((unmeasured ? "≥ " : "") + ByteFormat.string(exact)) }
-        if !estimates.isEmpty { parts.append("≈ \(ByteFormat.string(estimated))" + (parts.isEmpty && !unmeasured ? "" : " estimated")) }
-        if unmeasured, exact == 0 { parts.append(parts.isEmpty ? "Not re-measured" : "the rest not re-measured") }
-        return parts.joined(separator: parts.count == 2 && unmeasured && exact == 0 ? ", " : " + ")
-    }
-    /// Freed on the Mac by commands, plus whatever was later deleted from the Trash.
-    public var freedOnMac: Int64 { freed(.mac) + deletedFromTrash }
-    /// This run's entries that are still in the Trash.
+    /// This run's entries that are still in the Trash, as far as this record knows.
     public var stillInTrash: [TrashEntry] {
         let gone = Set(trashDeletions.flatMap(\.deleted).map(\.landed))
         return trashed.filter { !gone.contains($0.landed) }
     }
+
+    /// What Results, History and the receipt say about the run.
+    public var summary: RunSummary { RunSummary(self) }
+}
+
+/// A run summed up once for every place that shows it: the outcome first, then free space
+/// on the Mac, then each destination on its own. Nothing here adds destinations together,
+/// adds the free-space change to them, or changes when something is later deleted from the Trash
+/// (except `remaining`).
+public struct RunSummary: Equatable, Sendable {
+    /// One destination's result. Never summed with another.
+    public struct Column: Equatable, Sendable {
+        public var destination: Destination
+        /// "Mac tool measurements", "Moved to the Trash" or "Inside container VMs".
+        public var title: String
+        /// "5.0 GB reduction", "8.0 GB moved", "0 bytes measured reduction", "Not re-measured",
+        /// "Failed · effect unknown" or "No steps ran".
+        public var amount: String
+        /// What the amount can and can't say ("Moved items still take space until deleted.").
+        public var note: String?
+        /// In order: "Predicted ≤ 5.5 GB for steps that ran", "1 step not re-measured",
+        /// "1 failed step not included · effect unknown".
+        public var details: [String]
+    }
+
+    /// "11 of 13 steps done, 1 partly done, 1 skipped."
+    public var outcome: String
+    public var freeSpace: FreeSpace
+    /// Said with every measured change.
+    public var freeSpaceCaveat: String?
+    /// Destinations the run had steps for, in a fixed order.
+    public var columns: [Column]
+    /// "2.0 GB remaining in this record" once anything was deleted later: entries this record
+    /// still lists, at their sizes when moved. Finder may have moved them since.
+    public var remaining: String?
+
+    init(_ run: RunRecord) {
+        outcome = run.summaryText
+        freeSpace = run.freeSpace ?? FreeSpace(before: nil, after: nil)
+        freeSpaceCaveat = freeSpace.caveat(cause: "this cleanup")
+        columns = Destination.allCases.compactMap { d in Self.column(d, run.steps.filter { $0.step.destination == d }) }
+        remaining = run.trashDeletions.isEmpty ? nil : "\(run.stillInTrash.bytesText) remaining in this record"
+    }
+
+    /// The figures cover steps that removed something (done or partly done). Failed steps
+    /// are named outside them: a failure's effect is unknown, not zero.
+    private static func column(_ d: Destination, _ results: [RunRecord.StepResult]) -> Column? {
+        guard !results.isEmpty else { return nil }
+        let ran = results.filter(\.outcome.didRun), failed = results.filter(\.isFailed).count
+        let measured = ran.compactMap(\.outcome.measured), total = measured.reduce(0, +)
+        let amount: String
+        if ran.isEmpty {
+            // A skipped Trash step may have tried to move every target and moved none.
+            if failed > 0 { amount = "Failed · effect unknown" }
+            else if results.contains(where: { if case .skipped = $0.outcome { true } else { false } }) { amount = "Nothing removed" }
+            else { amount = "No steps ran" }
+        }
+        else if d == .trash { amount = "\(ran.flatMap(\.trashed).bytesText) moved" }
+        else if measured.isEmpty { amount = "Not re-measured" }
+        else { amount = total == 0 ? "0 bytes measured reduction" : "\(ByteFormat.string(total)) reduction" }
+
+        var details: [String] = []
+        if !ran.isEmpty {
+            let predicted = ran.map(\.step).combinedEstimate
+            details.append(predicted.map { "Predicted \($0) for steps that ran" } ?? "Predicted for steps that ran: mixed estimates")
+            if d != .trash, !measured.isEmpty, measured.count < ran.count { details.append("\(plural(ran.count - measured.count, "step")) not re-measured") }
+            if failed > 0 { details.append("\(plural(failed, "failed step")) not included · effect unknown") }
+        }
+        let title: String, note: String?
+        switch d {
+        case .mac:
+            title = "Mac tool measurements"
+            if ran.isEmpty { note = nil }
+            else if measured.isEmpty { note = "No tool measurement available." }
+            else if measured.count < ran.count || failed > 0 { note = "Only measured reductions are shown." }
+            else { note = "Measured after each step" }
+        case .trash:
+            title = "Moved to the Trash"
+            note = ran.isEmpty ? nil : "Moved items still take space until deleted."
+        case .containerDisk:
+            title = "Inside container VMs"
+            note = ran.isEmpty ? nil : "Space inside a VM may stay in its disk file."
+        }
+        return Column(destination: d, title: title, amount: amount, note: note, details: details)
+    }
 }
 
 extension ItemKind {
-    /// How "measured" is measured, when it's wider than the step's own targets.
-    public var measurementNote: String? {
+    /// What a measured reduction covers, when it's wider than the step's own targets.
+    public var measurementScope: String? {
         switch self {
-        case .nixDeadPaths: "as the change in the whole /nix volume"
-        case .dockerBuildCache: "as the change in the engine's whole build cache"
-        case .dockerUnusedImages, .podmanUnusedImages: "as the change in all the engine's images"
+        case .nixDeadPaths: "Measured across the whole /nix volume"
+        case .dockerBuildCache: "Measured across the engine's whole build cache"
+        case .dockerUnusedImages, .podmanUnusedImages: "Measured across all images in this engine"
         default: nil
         }
     }
 }
 
 public enum Receipt {
-    /// The plain-text receipt, the same in History and in the saved file. Each step leads
-    /// with its outcome, then what ran, what moved, what was left alone, and the approved list.
+    /// Said when only History's compact copy of a run is left.
+    static let partialNote = "Partial receipt. The full list isn't available."
+
+    /// The plain-text receipt, the same in History and in the saved file: the run's
+    /// outcome, free space and destinations, then each step (outcome, what ran, what moved,
+    /// what was left alone and the approved list), then each later deletion from the Trash.
     public static func text(_ run: RunRecord) -> String {
-        var lines = ["macstorage cleanup receipt",
-                     "Started \(run.started.formatted(date: .abbreviated, time: .shortened)): \(run.summaryText)", ""]
+        let summary = run.summary
+        var timing = "Started \(run.started.formatted(date: .abbreviated, time: .shortened))"
+        // An interrupted journal's finish date is the last checkpoint, not an end reading.
+        if let after = summary.freeSpace.after, after >= 0 {
+            timing += " · finished \(run.finished.formatted(date: .abbreviated, time: .shortened))"
+        }
+        var lines = ["macstorage cleanup receipt", "\(timing): \(summary.outcome)"]
+        if run.isCompact { lines.append(partialNote) }
+        lines += freeSpaceLines(summary.freeSpace, caveat: summary.freeSpaceCaveat)
+        for c in summary.columns {
+            lines.append("\(c.title): \(c.amount)")
+            if let note = c.note { lines.append("  " + note) }
+            lines += c.details.map { "  " + $0 }
+        }
+        lines.append("")
         for r in run.steps {
-            let s = r.step, title = "\(s.ownerName) · \(s.item.name)"
-            let freed = { (m: Int64?) in m.map { "\(ByteFormat.string($0)) \(s.destination == .trash ? "moved to the Trash" : s.destination == .containerDisk ? "freed inside a container VM" : "freed"), measured" + (s.item.kind.measurementNote.map { " " + $0 } ?? "") }
-                ?? "predicted \(s.expectedText), not re-measured" }
+            let s = r.step
+            lines.append("\(r.outcomeLabel.uppercased()) · \(s.ownerName) · \(s.item.name) · \(r.effectText)")
+            if let scope = r.scopeText { lines.append("  " + scope) }
             switch r.outcome {
-            case .done(let m): lines.append("\(r.leftAlone.isEmpty ? "DONE" : "PARTLY DONE (some left alone)") · \(title) · \(freed(m))" + (m == nil ? "" : " (predicted \(s.expectedText))"))
-            case .partial(let m, let problems): lines.append("PARTLY DONE · \(title) · \(freed(m))"); lines += problems.map { "  Problem: \($0)" }
-            case .skipped(let why): lines.append("SKIPPED · \(title) · \(why) Nothing was removed.")
-            case .notRun(let why): lines.append("NOT RUN · \(title) · \(why)")
-            case .failed(let e): lines.append("FAILED · \(title) · \(e)")
+            case .done: break
+            case .partial(_, let problems): lines += problems.map { "  Problem: \($0)" }
+            case .skipped(let why), .notRun(let why): lines.append("  " + why)
+            case .failed(let error): lines.append("  Error: " + error)
             }
             if !r.executed.isEmpty {
                 lines.append("  Commands run:")
@@ -344,20 +491,29 @@ public enum Receipt {
             // The approved list, always: a folder-clearing command doesn't name what it removed.
             if !s.approvedTargets.isEmpty {
                 let ran = !(r.executed.isEmpty && r.trashed.isEmpty && r.leftAlone.isEmpty)
-                lines.append(ran ? "  Approved (\(plural(s.approvedTargets.count, s.item.targetUnit))):" : "  Planned, not executed:")
+                let approved = run.isCompact ? "Approved targets still on record" : "Approved (\(plural(s.approvedTargets.count, s.item.targetUnit)))"
+                lines.append(ran ? "  \(approved):" : "  Planned, not executed:")
                 lines += s.approvedTargets.map { "    \($0.id)" }
             }
             lines.append("")
         }
         for d in run.trashDeletions {
-            lines.append("Later, \(d.date.formatted(date: .omitted, time: .shortened)): deleted \(plural(d.deleted.count, "item")) (\(d.deleted.bytesText)) from the Trash permanently\(d.includedPickedFiles ? ", including your picked files" : ""):")
+            lines.append(d.title)
+            lines.append("  \(d.date.formatted(date: .abbreviated, time: .shortened)) · \(plural(d.deleted.count, "item"))\(d.includedPickedFiles ? ", including your picked files" : "")")
             lines += d.deleted.map { "    \($0.original)" }
+            lines += freeSpaceLines(d.freeSpaceReadings, caveat: d.freeSpaceCaveat).map { "  " + $0 }
             if !d.refused.isEmpty {
-                lines.append("  Refused (moved, replaced or restored since):")
+                lines.append("  Refused (couldn't verify or delete):")
                 lines += d.refused.map { "    \($0)" }
             }
+            lines.append("")
         }
+        if let remaining = summary.remaining { lines.append(remaining) }
         return lines.joined(separator: "\n")
+    }
+
+    private static func freeSpaceLines(_ f: FreeSpace, caveat: String?) -> [String] {
+        [f.headline, f.readingsText, caveat].compactMap { $0 }
     }
 }
 

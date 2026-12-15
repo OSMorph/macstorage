@@ -152,7 +152,7 @@ public enum Rules {
                         action: .userActsInApp("Delete folders of artifacts you no longer build against in Finder"))
         case .dockerDiskSlack:
             return Rule(name: "VM system and unclaimed space", tier: .notRemovable,
-                        why: "The VM disk holds more than its images, containers, volumes and caches add up to: the VM's own system and logs, and space the engine hasn't handed back to macOS yet. The unclaimed part comes back when the engine trims its disk; the rest is needed to run it.")
+                        why: "The VM disk holds more than its images, containers, volumes and caches add up to. The difference can include the VM's system and logs. Space freed inside the VM may stay in its disk file on your Mac.")
         case .podmanUnusedImages:
             return Rule(name: "Images no container uses", tier: .probablySafe,
                         why: "\(f.count("unused")) of \(f.count("total")) images have no container, running or stopped. They download or rebuild when needed. The app removes exactly the approved names (or IDs for untagged images); Podman refuses any image a container has started using since.",

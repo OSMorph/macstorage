@@ -70,9 +70,9 @@ extension Destination {
     /// Short tag next to a number, so destinations stay distinguishable without adding them up.
     var shortLabel: String {
         switch self {
-        case .mac: "now"
-        case .trash: "via Trash"
-        case .containerDisk: "in a container VM"
+        case .mac: "Mac tools"
+        case .trash: "Trash"
+        case .containerDisk: "inside VM"
         }
     }
 }

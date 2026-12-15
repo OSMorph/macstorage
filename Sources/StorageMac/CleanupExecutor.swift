@@ -25,6 +25,8 @@ public final class StopSignal: @unchecked Sendable {
 /// - Every command the app starts is recorded, including one that fails; a step that
 ///   fails or only partly succeeds stops the run.
 /// - Freed space is re-measured where it can be; otherwise the record says it wasn't.
+/// - Free space on the Mac is read once before the first step and once after the last,
+///   however the run ends. Other activity changes it too, so it's recorded, not attributed.
 ///
 /// Each check and the action after it are separate calls, so another process of the same
 /// user could still change things in between. That process could delete the files anyway,
@@ -32,10 +34,14 @@ public final class StopSignal: @unchecked Sendable {
 public struct CleanupExecutor: Sendable {
     let tools: any ToolRunning
     let home: String
+    /// Reads free space on the Mac; nil when the read fails.
+    let availableCapacity: @Sendable () -> Int64?
 
-    public init(tools: any ToolRunning, home: String = NSHomeDirectory()) {
+    public init(tools: any ToolRunning, home: String = NSHomeDirectory(),
+                availableCapacity: @escaping @Sendable () -> Int64? = { SystemProvider.availableCapacity() }) {
         self.tools = tools
         self.home = home
+        self.availableCapacity = availableCapacity
     }
 
     /// Recorded for the step in progress whenever the run is journaled, in case the app
@@ -47,9 +53,11 @@ public struct CleanupExecutor: Sendable {
     /// Runs the plan step by step. `journal` receives the record so far before each step
     /// (the step about to run marked as interrupted), so it can be saved in case the app
     /// quits. When it returns false (the record couldn't be saved), no further step starts.
+    /// A journaled record has only the opening free-space reading.
     public func run(_ plan: CleanupPlan, stop: StopSignal, progress: @Sendable (Int, StepOutcome?) -> Void = { _, _ in },
                     journal: @Sendable (RunRecord) -> Bool = { _ in true }) async -> RunRecord {
         let id = UUID(), started = Date()
+        let before = await offload(availableCapacity)
         var results: [RunRecord.StepResult] = []
         var haltReason: String?
         for (i, step) in plan.steps.enumerated() {
@@ -60,7 +68,8 @@ public struct CleanupExecutor: Sendable {
             let pending = plan.steps[i...].enumerated().map { n, s in
                 RunRecord.StepResult(step: s, outcome: n == 0 ? .failed(error: Self.interrupted) : .notRun(reason: "The app quit before this step started."))
             }
-            guard journal(RunRecord(id: id, started: started, finished: Date(), steps: results + pending)) else {
+            guard journal(RunRecord(id: id, started: started, finished: Date(), steps: results + pending,
+                                    freeSpace: FreeSpace(before: before, after: nil))) else {
                 haltReason = Self.notJournaled
                 results.append(.init(step: step, outcome: .notRun(reason: Self.notJournaled)))
                 continue
@@ -71,7 +80,8 @@ public struct CleanupExecutor: Sendable {
             progress(i, result.outcome)
             if result.outcome.stopsRun { haltReason = "Not started because an earlier step failed or only partly succeeded." }
         }
-        return RunRecord(id: id, started: started, finished: Date(), steps: results)
+        let after = await offload(availableCapacity)
+        return RunRecord(id: id, started: started, finished: Date(), steps: results, freeSpace: FreeSpace(before: before, after: after))
     }
 
     func perform(_ step: CleanupStep, previewTime: Date) async -> RunRecord.StepResult {
@@ -357,6 +367,17 @@ public struct CleanupExecutor: Sendable {
             deleted.append(entry)
         }
         return (deleted, refused)
+    }
+
+    /// The permanent deletion the user confirmed, as a record of its own: `deleteFromTrash`
+    /// with a free-space reading just before and just after, even when every entry is
+    /// refused. Synchronous: call it off the main actor.
+    public static func confirmedTrashDeletion(_ entries: [TrashEntry],
+                                              availableCapacity: @Sendable () -> Int64? = { SystemProvider.availableCapacity() }) -> RunRecord.TrashDeletion {
+        let before = availableCapacity()
+        let (deleted, refused) = deleteFromTrash(entries)
+        let after = availableCapacity()
+        return .init(date: Date(), deleted: deleted, refused: refused, freeSpace: FreeSpace(before: before, after: after))
     }
 
     // MARK: Re-checks

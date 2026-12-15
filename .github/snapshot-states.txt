@@ -1,0 +1,35 @@
+# Demo tour states the App workflow requires, kept by hand and independent of the tour.
+# Each state needs <state>-<appearance>.png and <state>-min-<appearance>.png in both appearances.
+
+# Sections
+overview
+owners
+folders
+history
+cleanup
+coverage
+
+# Walkthrough and partial scans
+overview-partial-scan
+coverage-partial-scan
+folders-library
+owners-docker
+owners-docker-volumes
+owners-downloads-picked
+cleanup-with-picks
+sheet-preview
+sheet-running
+sheet-results
+history-after-cleanup
+owners-cleaned-item
+welcome
+
+# R1 cleanup receipts
+results-free-gap
+results-free-down
+results-unmeasured
+results-failed
+results-trash-confirm
+results-after-trash
+history-receipt-open
+history-receipt-partial

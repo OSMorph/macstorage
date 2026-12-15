@@ -2,32 +2,32 @@
 
 # macstorage
 
-A macOS app that shows where disk space goes on a developer Mac in more detail than System Settings. It breaks "System Data" and "Developer" down into what actually owns the space: container VM disks, the Nix store, Xcode and simulators, package-manager caches, piles of git worktrees. For each item it says how much you'd really get back and whether it's safe to remove.
+A macOS app that shows where disk space goes on a developer Mac in more detail than System Settings. It breaks "System Data" and "Developer" down into what actually owns the space: container VM disks, the Nix store, Xcode and simulators, package-manager caches, piles of git worktrees. For each item it estimates how much could be removed and explains the risks.
 
 - Native SwiftUI, no network access, no AI. Recommendations come from built-in rules.
-- Uses each tool's own accounting (`docker system df`, `nix-store`, `xcrun simctl`, …) instead of naive `du`, and is APFS-aware (clones, sparse disk images, snapshots, purgeable space).
+- Uses each tool's own accounting (`docker system df`, `nix-store`, `xcrun simctl`, …) instead of naive `du`, and is APFS-aware (clones, sparse disk images, purgeable space).
 - Cleanup always shows exactly what it will delete before it deletes anything.
 
 The design is in [docs/PLAN.md](docs/PLAN.md).
 
 ## Install
 
-1. In Terminal, download and install it in one go (replace the version with the latest from [Releases](../../releases)):
-   ```sh
-   v=0.1.2; curl -fsSL "https://github.com/OSMorph/macstorage/releases/download/v$v/MacStorage-$v.zip" -o /tmp/macstorage.zip \
-     && rm -rf /Applications/MacStorage.app && ditto -x -k /tmp/macstorage.zip /Applications && open /Applications/MacStorage.app
-   ```
-   The app is self-signed, not notarized by Apple. A browser download gets a quarantine mark, and macOS then says "Apple could not verify…" and won't open it. `curl` doesn't add that mark. If you did download it in a browser, run `xattr -dr com.apple.quarantine /Applications/MacStorage.app`, or click **Open Anyway** in System Settings → Privacy & Security.
-2. In the app, follow the welcome screen: give it Full Disk Access (recommended), then scan.
-3. To update, run the same command with the new version. Full Disk Access should stay granted, because every release is signed with the same certificate (not yet confirmed across an update).
+1. Download `MacStorage-<version>.zip` from the latest release on the [Releases](../../releases) page.
+2. In Finder, double-click the zip to unpack it, then drag `MacStorage.app` into Applications.
+3. Open the app. It's self-signed and hasn't been notarized by Apple. If macOS blocks it and you trust this copy, go to System Settings → Privacy & Security and look for **Open Anyway** next to MacStorage. Confirm to open it. A managed Mac may disallow this.
+4. Follow the welcome screen and scan. Full Disk Access is optional. The app shows which areas it couldn't read.
 
-Nothing is deleted until you've reviewed a cleanup preview. Personal files only ever go to the Trash, one by one. Every cleanup is recorded in History with a receipt.
+The Finder opening steps still need testing on a real Mac. The release notes also include a Terminal download using `curl`, which worked on one unmanaged Mac.
+
+To update, repeat steps 1 to 3, replacing the old app. Check Full Disk Access again after the update. Whether it carries over is still unverified.
+
+Review the preview before starting cleanup. Personal files go to the Trash only if you pick and confirm them. Permanent deletion requires a separate confirmation with picked files off by default. History keeps a receipt for each cleanup.
 
 To try it without touching anything, launch it with sample data: `open /Applications/MacStorage.app --args --demo`.
 
 ## Status
 
-Early (0.x). The scan, recommendations, cleanup and history work; see [docs/PLAN.md](docs/PLAN.md) for what's planned. The `spikes/m0-probe/` folder holds the throwaway probe that checked what's possible on a managed Mac; its releases are tagged `probe-v*`.
+Early (0.x). The latest release is 0.1.2. It scans on request, recommends, cleans up after a preview, and keeps a history of scans and cleanups with charts and a forecast. Work on 0.2.0 is in progress. Results and receipts will show the Mac's free space before and after cleanup separately from what each step removed. Checks on a managed Mac, and whether Full Disk Access survives an update, are still open. See [docs/PLAN.md](docs/PLAN.md) for the design, what's verified and what's planned. The `spikes/m0-probe/` folder holds the throwaway probe that checked what's possible on a real Mac. Its releases are tagged `probe-v*`.
 
 ## A personal project
 

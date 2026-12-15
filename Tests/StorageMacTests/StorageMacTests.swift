@@ -17,7 +17,11 @@ final class FakeTools: ToolRunning, @unchecked Sendable {
         let line = ([tool] + arguments).joined(separator: " ")
         return lock.withLock {
             calls.append(line)
-            return answers.lazy.compactMap { $0(line) }.first ?? ToolOutput(status: 0, stdout: "")
+            // Scripted answers can record an event. Evaluate each at most once.
+            for answer in answers {
+                if let output = answer(line) { return output }
+            }
+            return ToolOutput(status: 0, stdout: "")
         }
     }
 }
@@ -143,6 +147,31 @@ final class Journal: @unchecked Sendable {
     var records: [RunRecord] { lock.withLock { stored } }
 }
 
+/// What happened, in order, across the executor's callbacks, tools and readings.
+final class Events: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [String] = []
+    func add(_ event: String) { lock.withLock { stored.append(event) } }
+    var all: [String] { lock.withLock { stored } }
+}
+
+/// Free-space readings from a script (nil once it runs out), each noted as "read".
+final class Readings: @unchecked Sendable {
+    private let lock = NSLock()
+    private var script: [Int64?]
+    private let events: Events
+
+    init(_ script: [Int64?], events: Events = Events()) {
+        self.script = script
+        self.events = events
+    }
+
+    func read() -> Int64? {
+        events.add("read")
+        return lock.withLock { script.isEmpty ? nil : script.removeFirst() }
+    }
+}
+
 final class CleanupSafetyTests: XCTestCase {
     var home: URL!
 
@@ -166,7 +195,10 @@ final class CleanupSafetyTests: XCTestCase {
         return path
     }
 
-    func executor(_ tools: FakeTools = FakeTools()) -> CleanupExecutor { CleanupExecutor(tools: tools, home: home.path) }
+    /// Free space reads as unknown unless a test scripts it: no test depends on this Mac's disk.
+    func executor(_ tools: FakeTools = FakeTools(), readings: Readings = Readings([])) -> CleanupExecutor {
+        CleanupExecutor(tools: tools, home: home.path, availableCapacity: { readings.read() })
+    }
 
     func testNothingOutsideTheHomeFolderIsMoved() async {
         let result = await executor().perform(step([Target("/etc/hosts"), Target(home.path + "/../../etc/hosts")]), previewTime: .now)
@@ -316,6 +348,157 @@ final class CleanupSafetyTests: XCTestCase {
         let run = await executor(tools).run(plan, stop: StopSignal(), journal: { _ in false })
         XCTAssertEqual(run.steps[0].outcome, .notRun(reason: CleanupExecutor.notJournaled))
         XCTAssertTrue(tools.calls.isEmpty)
+    }
+
+    // MARK: Free space
+
+    func commandStep(_ id: String) -> CleanupStep {
+        var s = step([Target(id)], action: .runOnTargets(Command("tool", ["--delete"]), .mac), kind: .goBuildCache)
+        s.item.id = "o/" + id
+        return s
+    }
+
+    func plan(_ steps: [CleanupStep]) -> CleanupPlan {
+        let disk = DiskUsage(total: 100, free: 50, purgeable: 0, dataVolumeUsed: nil)
+        let snapshot = Snapshot(date: Demo.scanDate, scanDuration: 0, disk: disk, owners: [], coverage: [])
+        var plan = CleanupPlan(snapshot: snapshot, selected: [], picks: [:])
+        plan.steps = steps
+        return plan
+    }
+
+    /// Tools that note each command in `events`; one starting with `failing` fails.
+    func logged(_ events: Events, failing: String? = nil) -> FakeTools {
+        FakeTools([{ line in
+            events.add(line)
+            return failing.map { line.hasPrefix($0) } == true ? ToolOutput(status: 1, stdout: "", stderr: "boom") : nil
+        }])
+    }
+
+    func testFreeSpaceIsReadBeforeTheFirstStepAndAfterTheLast() async {
+        let events = Events(), journal = Journal()
+        let run = await executor(logged(events), readings: Readings([24_000_000_000, 27_000_000_000], events: events))
+            .run(plan([commandStep("a"), commandStep("b")]), stop: StopSignal(), journal: { events.add("journal"); journal.add($0); return true })
+        XCTAssertEqual(events.all, ["read", "journal", "tool --delete a", "journal", "tool --delete b", "read"])
+        XCTAssertEqual(run.freeSpace?.before, 24_000_000_000)
+        XCTAssertEqual(run.freeSpace?.after, 27_000_000_000)
+        XCTAssertEqual(journal.records.count, 2)
+        XCTAssertTrue(journal.records.allSatisfy { $0.freeSpace?.before == 24_000_000_000 && $0.freeSpace?.after == nil },
+                      "a journal has only the opening reading")
+        XCTAssertEqual(run.steps.map(\.outcome), [.done(measured: nil), .done(measured: nil)])
+    }
+
+    func testAStoppedRunFinishesItsStepAndStillReadsFreeSpaceAfter() async {
+        let events = Events(), stop = StopSignal()
+        let run = await executor(logged(events), readings: Readings([5_000, 6_000], events: events))
+            .run(plan([commandStep("a"), commandStep("b")]), stop: stop, progress: { _, outcome in if outcome != nil { stop.stop() } },
+                 journal: { _ in events.add("journal"); return true })
+        XCTAssertEqual(events.all, ["read", "journal", "tool --delete a", "read"])
+        XCTAssertEqual(run.steps.map(\.outcome), [.done(measured: nil), .notRun(reason: "Cleanup was stopped before this step.")])
+        XCTAssertEqual(run.freeSpace?.before, 5_000)
+        XCTAssertEqual(run.freeSpace?.after, 6_000)
+    }
+
+    func testARunStoppedBeforeItStartsStillHasBothReadings() async {
+        let events = Events(), stop = StopSignal()
+        stop.stop()
+        let run = await executor(logged(events), readings: Readings([5_000, 5_000], events: events))
+            .run(plan([commandStep("a")]), stop: stop, journal: { _ in events.add("journal"); return true })
+        XCTAssertEqual(events.all, ["read", "read"])
+        XCTAssertEqual(run.steps.map(\.outcome), [.notRun(reason: "Cleanup was stopped before this step.")])
+        XCTAssertEqual(run.freeSpace?.before, 5_000)
+        XCTAssertEqual(run.freeSpace?.after, 5_000)
+    }
+
+    func testAFailedStepStillLeavesBothReadings() async {
+        let events = Events()
+        let run = await executor(logged(events, failing: "tool --delete a"), readings: Readings([5_000, 4_000], events: events))
+            .run(plan([commandStep("a"), commandStep("b")]), stop: StopSignal(), journal: { _ in events.add("journal"); return true })
+        XCTAssertEqual(events.all, ["read", "journal", "tool --delete a", "read"])
+        XCTAssertEqual(run.steps.map(\.outcome), [.failed(error: "boom"), .notRun(reason: "Not started because an earlier step failed or only partly succeeded.")])
+        XCTAssertEqual(run.freeSpace?.before, 5_000)
+        XCTAssertEqual(run.freeSpace?.after, 4_000)
+    }
+
+    func testASkippedStepAndTheStepsAfterItRunBetweenTheReadings() async {
+        let events = Events()
+        let run = await executor(logged(events), readings: Readings([5_000, 6_000], events: events))
+            .run(plan([step([Target("/etc/hosts")]), commandStep("b")]), stop: StopSignal(), journal: { _ in events.add("journal"); return true })
+        XCTAssertEqual(events.all, ["read", "journal", "journal", "tool --delete b", "read"])
+        XCTAssertEqual(run.steps.map(\.outcome), [.skipped(reason: "Nothing on the approved list was still as you reviewed it."), .done(measured: nil)])
+        XCTAssertEqual(run.steps[0].leftAlone, ["/etc/hosts: outside your home folder."])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: "/etc/hosts"))
+        XCTAssertEqual(run.freeSpace?.after, 6_000)
+    }
+
+    func testARefusedJournalChangesNothingAndStillLeavesBothReadings() async {
+        let events = Events(), tools = logged(events)
+        let kept = file("kept.log")
+        let run = await executor(tools, readings: Readings([7_000, 7_000], events: events))
+            .run(plan([step([Target(kept, identity: FileSizes.identity(kept))]), commandStep("b")]), stop: StopSignal(),
+                 journal: { _ in events.add("journal refused"); return false })
+        defer { run.steps.flatMap(\.trashed).forEach { try? FileManager.default.removeItem(atPath: $0.landed) } }
+        XCTAssertEqual(events.all, ["read", "journal refused", "read"])
+        XCTAssertTrue(tools.calls.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: kept), "nothing was moved to the Trash")
+        XCTAssertEqual(run.steps.map(\.outcome), [.notRun(reason: CleanupExecutor.notJournaled), .notRun(reason: CleanupExecutor.notJournaled)])
+        XCTAssertTrue(run.steps.allSatisfy { $0.trashed.isEmpty && $0.executed.isEmpty })
+        XCTAssertEqual(run.freeSpace?.before, 7_000)
+        XCTAssertEqual(run.freeSpace?.after, 7_000)
+    }
+
+    func testAFailedReadingStaysMissingAndAZeroReadingIsKept() async {
+        let journal = Journal()
+        let run = await executor(readings: Readings([nil, 0])).run(plan([commandStep("a")]), stop: StopSignal(), journal: { journal.add($0); return true })
+        XCTAssertNotNil(run.freeSpace, "a run that tried to read has its pair, unlike a record from before readings")
+        XCTAssertNil(run.freeSpace?.before)
+        XCTAssertEqual(run.freeSpace?.after, 0)
+        XCTAssertNotNil(journal.records.first?.freeSpace)
+        XCTAssertNil(journal.records.first?.freeSpace?.before)
+    }
+
+    func testAnInterruptedRunIsRecoveredWithOnlyItsOpeningReading() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "macstorage-store-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = HistoryStore(folder: folder)
+        // As if the app quit during the last step: only the journal reached disk.
+        let finished = await executor(readings: Readings([24_000_000_000, 27_000_000_000]))
+            .run(plan([commandStep("a"), commandStep("b")]), stop: StopSignal(), journal: { (try? store.journal($0)) != nil })
+        let recovered = try XCTUnwrap(store.recoverJournaledRuns().first)
+        XCTAssertEqual(recovered.id, finished.id)
+        XCTAssertEqual(recovered.steps.map(\.outcome), [.done(measured: nil), .failed(error: CleanupExecutor.interrupted)])
+        XCTAssertEqual(recovered.freeSpace?.before, 24_000_000_000)
+        XCTAssertNil(recovered.freeSpace?.after, "no end reading for a run that didn't end")
+        XCTAssertEqual(store.loadHistory().runs.first?.freeSpace, recovered.freeSpace)
+    }
+
+    func testAConfirmedDeletionIsReadJustBeforeAndJustAfterDeleting() async throws {
+        let path = file("old.log")
+        let moved = await executor().perform(step([Target(path, identity: FileSizes.identity(path))]), previewTime: .now)
+        let entry = try XCTUnwrap(moved.trashed.first)
+        defer { try? FileManager.default.removeItem(atPath: entry.landed) }
+        let events = Events(), readings = Readings([10_000, 16_000], events: events)
+        let deletion = CleanupExecutor.confirmedTrashDeletion([entry]) {
+            events.add(FileManager.default.fileExists(atPath: entry.landed) ? "in the Trash" : "deleted")
+            return readings.read()
+        }
+        XCTAssertEqual(events.all, ["in the Trash", "read", "deleted", "read"])
+        XCTAssertEqual(deletion.deleted.map(\.original), [path])
+        XCTAssertTrue(deletion.refused.isEmpty)
+        XCTAssertEqual(deletion.freeSpace?.before, 10_000)
+        XCTAssertEqual(deletion.freeSpace?.after, 16_000)
+    }
+
+    func testARefusedDeletionStillHasItsOwnReadings() {
+        let path = file("keep.tmp")
+        let entry = TrashEntry(original: path, landed: path, identity: FileSizes.identity(path), bytes: 1, picked: false)
+        let readings = Readings([nil, 3_000])
+        let deletion = CleanupExecutor.confirmedTrashDeletion([entry], availableCapacity: { readings.read() })
+        XCTAssertEqual(deletion.refused, [path])
+        XCTAssertTrue(deletion.deleted.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+        XCTAssertNotNil(deletion.freeSpace)
+        XCTAssertNil(deletion.freeSpace?.before)
+        XCTAssertEqual(deletion.freeSpace?.after, 3_000)
     }
 
     // MARK: Docker binding
@@ -868,6 +1051,16 @@ final class VolumeTests: XCTestCase {
         XCTAssertLessThan(macos.onDisk + data, disk.used + disk.total / 50, "the volumes overlap: some report the container")
     }
 
+    func testFreeSpaceReadsRejectFailuresAndKeepAZero() throws {
+        XCTAssertNil(SystemProvider.validCapacity(nil))
+        XCTAssertNil(SystemProvider.validCapacity(-1))
+        XCTAssertEqual(SystemProvider.validCapacity(0), 0)
+        XCTAssertEqual(SystemProvider.validCapacity(5_000_000_000), 5_000_000_000)
+        // On this Mac: a real reading, within the disk.
+        let free = try XCTUnwrap(SystemProvider.availableCapacity())
+        XCTAssertLessThanOrEqual(free, SystemProvider.diskUsage().total)
+    }
+
     func testAFolderIsntAVolume() {
         XCTAssertTrue(SystemProvider.isMountPoint("/"))
         XCTAssertFalse(SystemProvider.isMountPoint(NSTemporaryDirectory()))
@@ -1092,14 +1285,89 @@ final class HistoryStoreTests: XCTestCase {
 
     override func tearDownWithError() throws { try? FileManager.default.removeItem(at: folder) }
 
-    func bigRun() -> RunRecord {
+    func bigRun(freeSpace: FreeSpace? = nil) -> RunRecord {
         let targets = (0..<300).map { Target("/cache/file-\($0)", bytes: 1) }
         let item = Item(id: "o/big", kind: .goBuildCache, name: "Big", onDisk: .bytes(300), reclaimable: .bytes(300), tier: .safe,
                         explanation: "", targets: targets)
         let step = CleanupStep(item: item, ownerName: "O", approvedTargets: targets, expectedBytes: 300, destination: .mac)
         let executed = (0..<10).map { "tool --delete batch-\($0)" }
         return RunRecord(started: Date(timeIntervalSince1970: 1_800_000_000), finished: Date(timeIntervalSince1970: 1_800_000_100),
-                         steps: [.init(step: step, outcome: .done(measured: 300), executed: executed)])
+                         steps: [.init(step: step, outcome: .done(measured: 300), executed: executed)], freeSpace: freeSpace)
+    }
+
+    func testReadingsSurviveCompactionALaterDeletionAndAReload() throws {
+        let opening = FreeSpace(before: 24_000_000_000, after: 27_000_000_000)
+        let run = bigRun(freeSpace: opening)
+        try HistoryStore(folder: folder).save(run)
+        var compact = try XCTUnwrap(HistoryStore(folder: folder).loadHistory().runs.first)
+        XCTAssertEqual(compact.freeSpace, opening)
+        XCTAssertEqual(compact.steps[0].step.approvedTargets.count, 200)
+        // A later deletion, recorded from History after a relaunch.
+        let event = RunRecord.TrashDeletion(date: Date(timeIntervalSince1970: 1_800_086_400), deleted: [], refused: ["/gone"],
+                                            freeSpace: FreeSpace(before: 30_000_000_000, after: 36_000_000_000))
+        compact.trashDeletions.append(event)
+        try HistoryStore(folder: folder).save(compact)
+
+        let reloaded = HistoryStore(folder: folder)
+        let full = try XCTUnwrap(reloaded.fullRun(run.id))
+        XCTAssertEqual(full.freeSpace, opening, "the run's own readings don't change")
+        XCTAssertEqual(full.trashDeletions, [event])
+        XCTAssertEqual(full.steps[0].step.approvedTargets.count, 300)
+        let history = try XCTUnwrap(reloaded.loadHistory().runs.first)
+        XCTAssertEqual(history.freeSpace, opening)
+        XCTAssertEqual(history.trashDeletions, [event])
+        XCTAssertTrue(reloaded.recoverJournaledRuns().isEmpty)
+    }
+
+    func testSavingAgainAfterAFailureStoresTheRecordsReadings() throws {
+        let store = HistoryStore(folder: folder)
+        try FileManager.default.createDirectory(at: folder.appending(path: "Runs"), withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: folder.appending(path: "history.json"))
+        chmod(folder.path, 0o555)   // history.json can't be set aside, so the first save fails
+        defer { chmod(folder.path, 0o755) }
+        let run = bigRun(freeSpace: FreeSpace(before: 24_000_000_000, after: nil))
+        XCTAssertThrowsError(try store.save(run))
+        chmod(folder.path, 0o755)
+        try store.save(run)   // the app's retry saves the same record
+        XCTAssertEqual(store.fullRun(run.id)?.freeSpace, run.freeSpace)
+        XCTAssertEqual(store.loadHistory().runs.first?.freeSpace, run.freeSpace)
+    }
+
+    func testARecordWithoutReadingsOpensAsBeforeAndIsntRewritten() throws {
+        let store = HistoryStore(folder: folder)
+        var run = bigRun()
+        run.trashDeletions = [.init(date: Date(timeIntervalSince1970: 1_800_086_400), deleted: [], refused: ["/gone"])]
+        let receipt = try XCTUnwrap(try store.save(run))
+        let files = [folder.appending(path: "history.json"), folder.appending(path: "Runs/\(run.id.uuidString).json"), receipt]
+        for url in files.prefix(2) {
+            XCTAssertFalse(try String(contentsOf: url, encoding: .utf8).contains("freeSpace"), "the keys are absent, as the previous release wrote it")
+        }
+        // A current receipt in the old format survives even when today's renderer differs.
+        try Data("Earlier receipt".utf8).write(to: receipt)
+        let written = try files.map { try Data(contentsOf: $0) }
+
+        let upgraded = HistoryStore(folder: folder)
+        XCTAssertTrue(upgraded.recoverJournaledRuns().isEmpty, "nothing is regenerated on upgrade")
+        let compact = try XCTUnwrap(upgraded.loadHistory().runs.first)
+        XCTAssertNil(compact.freeSpace)
+        XCTAssertNil(compact.trashDeletions.first?.freeSpace)
+        XCTAssertNil(upgraded.fullRun(run.id)?.freeSpace)
+        XCTAssertEqual(try upgraded.receipt(compact), receipt)
+        XCTAssertEqual(try files.map { try Data(contentsOf: $0) }, written)
+    }
+
+    func testAReceiptFromOnlyTheCompactCopySaysItsPartial() throws {
+        let store = HistoryStore(folder: folder)
+        let compact = HistoryStore.compacted(bigRun(freeSpace: FreeSpace(before: 1_000, after: 2_000)))
+        XCTAssertNil(try store.save(compact), "with no full record, only History gets the copy")
+        XCTAssertNil(store.fullRun(compact.id))
+        let text = try String(contentsOf: try store.receipt(compact), encoding: .utf8)
+        XCTAssertTrue(text.contains("Partial receipt. The full list isn't available."))
+        XCTAssertTrue(text.contains("Approved targets still on record:"))
+        XCTAssertFalse(text.contains("Approved (200"))
+        XCTAssertFalse(text.contains("/cache/file-299"))
+        let fullReceipt = try XCTUnwrap(try HistoryStore(folder: folder.appending(path: "other")).save(bigRun()))
+        XCTAssertFalse(try String(contentsOf: fullReceipt, encoding: .utf8).contains("Partial receipt"))
     }
 
     func testHistoryKeepsACompactCopyAndTheRunFileKeepsEverything() throws {

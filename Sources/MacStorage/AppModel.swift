@@ -77,7 +77,12 @@ final class AppModel {
     private(set) var currentPlan: CleanupPlan?
 
     private(set) var scanning: ScanProgress?
-    var sheet: SheetPhase?
+    /// Showing, leaving or replacing any sheet ends a Trash deletion's confirmation, demo
+    /// scenarios' included.
+    var sheet: SheetPhase? { didSet { confirmingTrashRunID = nil } }
+    /// The run whose results show the permanent Trash deletion's confirmation. The deletion
+    /// runs only while it's set to the run shown.
+    var confirmingTrashRunID: UUID?
     /// Set when saving the scan failed; shown above the content with a retry.
     private(set) var scanSaveError: String?
     /// Runs whose record couldn't be saved, with the error. Kept in memory, offered for retry.
@@ -88,7 +93,8 @@ final class AppModel {
     private(set) var quitting = false
     /// Set when the in-progress record couldn't be saved during the run.
     private(set) var journalFailed = false
-    private(set) var fullDiskAccess = FullDiskAccess.isGranted
+    /// Demo mode never reads this Mac's access: its example Mac was scanned with it.
+    private(set) var fullDiskAccess: Bool
 
     private var scanTask: Task<Void, Never>?
     /// Identifies the scan in progress, so late progress from a stopped scan is ignored.
@@ -123,14 +129,17 @@ final class AppModel {
 
     /// Saves every record that couldn't be saved before; true when none is left unsaved.
     func retryUnsaved() async -> Bool {
-        for run in history.runs where unsavedRuns[run.id] != nil { await persist(run) }
+        for run in history.runs where unsavedRuns[run.id] != nil { await persistLatest(run) }
         return unsavedRuns.isEmpty
     }
 
-    init(demo: Bool) {
+    init(demo: Bool, scenario: Demo.Scenario? = nil) {
         self.demo = demo
+        fullDiskAccess = demo || FullDiskAccess.isGranted
         if demo {
-            load(Demo.snapshot(), history: Demo.history())
+            // The small receipt examples don't need the walkthrough's large target lists.
+            if let scenario { load(Demo.exampleSnapshot(), history: Demo.exampleHistory(scenario)) }
+            else { load(Demo.snapshot(), history: Demo.history()) }
             loading = false
         } else {
             let store = store
@@ -173,6 +182,7 @@ final class AppModel {
     }
 
     func refreshAccess() {
+        guard !demo else { return }
         let granted = FullDiskAccess.isGranted
         guard granted != fullDiskAccess else { return }
         fullDiskAccess = granted
@@ -336,41 +346,66 @@ final class AppModel {
         selected.subtract(cleanupState.skipped)
         dropRemovedPicks()
         history.runs.insert(run, at: 0)
-        await persist(run)
+        await persistLatest(run)
         stopping = false
         sheet = .results(run)
         finishedBusyWork(saved: unsavedRuns.isEmpty)
     }
 
-    func persist(_ run: RunRecord) async {
+    /// The last record save started. Saves run one at a time, so an older copy never lands
+    /// after a newer one, and reads of the saved files wait for the saves before them.
+    @ObservationIgnored private var lastSave: Task<Void, Never>?
+
+    /// Saves the run as History holds it when its turn comes (`run` if History doesn't have
+    /// it), so a retry queued before a later Trash deletion saves that deletion too.
+    func persistLatest(_ run: RunRecord) async {
         guard !demo else { return }
-        let store = store
-        let error: String? = await offload { do { try store.save(run); return nil } catch { return error.localizedDescription } }
-        unsavedRuns[run.id] = error.map { "This cleanup's record couldn't be saved (\($0)). The cleanup itself is done." }
+        let previous = lastSave, store = store
+        let saving = Task {
+            await previous?.value
+            let record = history.runs.first { $0.id == run.id } ?? run
+            let error: String? = await offload { do { try store.save(record); return nil } catch { return error.localizedDescription } }
+            unsavedRuns[run.id] = error.map { "This cleanup's record couldn't be saved (\($0)). The cleanup itself is done." }
+        }
+        lastSave = saving
+        await saving.value
     }
 
+    /// Permanently deletes the entries of `run` still in the Trash, the user's picked files
+    /// only with `includePicked`: exactly those its confirmation listed. Runs only while that
+    /// confirmation is open over results showing `run` as it is now, so a closed confirmation,
+    /// a stale copy or a repeated click deletes nothing. Recorded as an event of its own,
+    /// with free space read just before and after, refusals included.
     func deleteFromTrash(_ run: RunRecord, includePicked: Bool) async {
+        let chosen = run.stillInTrash.filter { includePicked || !$0.picked }
+        // Deletions only add events to a run, so the count tells whether `run` is the one shown.
+        guard !deletingFromTrash, !chosen.isEmpty, confirmingTrashRunID == run.id,
+              case .results(let shown)? = sheet, shown.id == run.id, shown.trashDeletions.count == run.trashDeletions.count else { return }
         deletingFromTrash = true
         defer { deletingFromTrash = false; finishedBusyWork(saved: unsavedRuns.isEmpty) }
-        let chosen = run.stillInTrash.filter { includePicked || !$0.picked }
+        await lastSave?.value
         // The record on disk is the full one, unless this session has changes it couldn't save.
         let demo = demo, store = store, useMemory = demo || unsavedRuns[run.id] != nil
         // Deleting tens of gigabytes takes a while: keep it off the main actor. The deletion
         // is added to the full record, not the compact copy History loaded.
-        let (deleted, refused, full) = await offload {
-            let (deleted, refused) = demo ? (chosen, []) : CleanupExecutor.deleteFromTrash(chosen)
-            return (deleted, refused, useMemory ? run : store.fullRun(run.id) ?? run)
+        let (deletion, full) = await offload {
+            let full = useMemory ? run : store.fullRun(run.id) ?? run
+            return (demo ? Demo.trashDeletion(chosen, in: full, date: .now) : CleanupExecutor.confirmedTrashDeletion(chosen), full)
         }
         var updated = full
-        updated.trashDeletions.append(.init(date: .now, deleted: deleted, refused: refused))
+        updated.trashDeletions.append(deletion)
         if let i = history.runs.firstIndex(where: { $0.id == run.id }) { history.runs[i] = updated }
-        await persist(updated)
-        if case .results? = sheet { sheet = .results(updated) }
+        await persistLatest(updated)
+        // Showing the updated results ends the confirmation.
+        if case .results(let shown)? = sheet, shown.id == run.id { sheet = .results(updated) }
     }
 
     /// The run's receipt file, or the reason it couldn't be written. While the run's record
     /// is unsaved, the receipt is written from the record in memory, the latest one.
     func receipt(_ run: RunRecord) async -> Result<URL, Error> {
+        // Demo mode writes no files.
+        guard !demo else { return .failure(CocoaError(.featureUnsupported)) }
+        await lastSave?.value
         let store = store, latest = unsavedRuns[run.id] != nil ? history.runs.first { $0.id == run.id } ?? run : nil
         return await offload { Result<URL, Error> { try latest.map(store.writeReceipt) ?? store.receipt(run) } }
     }
@@ -379,19 +414,25 @@ final class AppModel {
     /// it's unsaved.
     func fullRun(_ run: RunRecord) async -> RunRecord {
         if demo { return run }
+        await lastSave?.value
         if unsavedRuns[run.id] != nil { return history.runs.first { $0.id == run.id } ?? run }
         let store = store
         return await offload { store.fullRun(run.id) ?? run }
     }
 
     /// Lists a skipped folder-clearing item again and ticks it, so it can run without a
-    /// full scan. Returns false if the folder couldn't be listed completely.
+    /// full scan. Returns false if the folder couldn't be listed completely. Demo mode lists
+    /// nothing: the sample list stands.
     func refresh(_ itemID: String) async -> Bool {
         guard let snapshot, let o = snapshot.owners.firstIndex(where: { $0.items.contains { $0.id == itemID } }),
-              let i = snapshot.owners[o].items.firstIndex(where: { $0.id == itemID }),
-              let fresh = await LanguageCachesProvider.refreshed(snapshot.owners[o].items[i],
-                                                                 ScanContext(tools: Shell(tools: await locator()), fullDiskAccess: fullDiskAccess)) else { return false }
-        self.snapshot?.owners[o].items[i] = fresh
+              let i = snapshot.owners[o].items.firstIndex(where: { $0.id == itemID }) else { return false }
+        if !demo {
+            let context = ScanContext(tools: Shell(tools: await locator()), fullDiskAccess: fullDiskAccess)
+            guard let fresh = await LanguageCachesProvider.refreshed(snapshot.owners[o].items[i], context),
+                  let current = self.snapshot, current.date == snapshot.date, current.owners.indices.contains(o),
+                  current.owners[o].items.indices.contains(i), current.owners[o].items[i].id == itemID else { return false }
+            self.snapshot?.owners[o].items[i] = fresh
+        }
         cleanupState.skipped.remove(itemID)
         selected.insert(itemID)
         return true
@@ -459,8 +500,9 @@ enum FullDiskAccess {
     }
 }
 
-/// Simulates a run in demo mode: nothing is touched. Docker images are skipped as if the
-/// re-check found a changed list, to show that path.
+/// Simulates a run in demo mode: nothing is touched and free space isn't read (the readings
+/// are canned). Docker images are skipped as if the re-check found a changed list, to show
+/// that path.
 enum DemoExecutor {
     static func run(_ plan: CleanupPlan, stop: StopSignal, progress: @Sendable @escaping (Int, StepOutcome?) -> Void) async -> RunRecord {
         var results: [RunRecord.StepResult] = []
@@ -488,6 +530,6 @@ enum DemoExecutor {
             results.append(result)
             progress(i, result.outcome)
         }
-        return RunRecord(started: .now, finished: .now, steps: results)
+        return RunRecord(started: .now, finished: .now, steps: results, freeSpace: Demo.walkthroughFreeSpace)
     }
 }

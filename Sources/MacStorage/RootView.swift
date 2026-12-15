@@ -3,6 +3,7 @@ import StorageMac
 import SwiftUI
 
 struct RootView: View {
+    static let sheetSize = CGSize(width: 780, height: 680)
     @Bindable var model: AppModel
 
     var body: some View {
@@ -22,16 +23,19 @@ struct RootView: View {
                     if model.loading {
                         ProgressView("Loading the last scan…").frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else if model.snapshot == nil {
-                        WelcomeView(model: model)
+                        WelcomeView(model: model).snapshotMarker("welcome")
                     } else {
-                        switch model.section {
-                        case .overview: OverviewView(model: model)
-                        case .owners: OwnersView(model: model)
-                        case .folders: FoldersView(model: model)
-                        case .history: HistoryView(model: model)
-                        case .cleanup: CleanupView(model: model)
-                        case .coverage: CoverageView(model: model)
+                        Group {
+                            switch model.section {
+                            case .overview: OverviewView(model: model)
+                            case .owners: OwnersView(model: model)
+                            case .folders: FoldersView(model: model)
+                            case .history: HistoryView(model: model)
+                            case .cleanup: CleanupView(model: model)
+                            case .coverage: CoverageView(model: model)
+                            }
                         }
+                        .snapshotMarker(model.section.rawValue)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -55,7 +59,7 @@ struct RootView: View {
             .searchSuggestions { SearchSuggestions(model: model) }
         }
         .sheet(isPresented: Binding(get: { model.sheet != nil }, set: { if !$0 { model.sheet = nil } })) {
-            CleanupSheet(model: model).frame(width: 780, height: 680)
+            CleanupSheet(model: model).frame(width: Self.sheetSize.width, height: Self.sheetSize.height)
         }
     }
 

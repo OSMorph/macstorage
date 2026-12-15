@@ -45,24 +45,25 @@ public enum OwnerKind: String, Codable, CaseIterable, Sendable {
     }
 }
 
-/// Where reclaimed space shows up, so totals never mix different kinds of "freed".
+/// How a step reduces what's stored, so totals never mix different kinds of reduction.
+/// None of them is a reading of free space, which is observed separately.
 public enum Destination: String, Codable, CaseIterable, Sendable {
-    /// Freed on the Mac as soon as the step runs.
+    /// Removed from the Mac's own disk by a Mac tool. Sizes are estimates from the scan.
     case mac
-    /// Moved to the Trash: freed only once the Trash is emptied.
+    /// Moved to the Trash. Moved items still take space until they're deleted.
     case trash
-    /// Freed inside a container engine's VM disk, which shrinks on its own schedule.
+    /// Removed inside a container engine's VM. The space may stay in the VM's disk file.
     case containerDisk
 
-    /// Space that comes back on the Mac's own disk (right away or once the Trash is
-    /// emptied), unlike space freed inside a container engine's VM disk.
+    /// Stored on the Mac's own disk (removed by a Mac tool or moved to the Trash), unlike
+    /// space inside a container engine's VM disk.
     public var isOnHost: Bool { self != .containerDisk }
 
     public var label: String {
         switch self {
-        case .mac: "Freed on your Mac right away"
-        case .trash: "Freed after you empty the Trash"
-        case .containerDisk: "Freed inside container VMs"
+        case .mac: "To remove with Mac tools"
+        case .trash: "To move to the Trash"
+        case .containerDisk: "To remove inside container VMs"
         }
     }
 }

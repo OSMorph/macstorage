@@ -191,22 +191,24 @@ struct HistoryView: View {
 
     var body: some View {
         let h = model.history
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                if h.hasComparison {
-                    comparison(h)
-                } else {
-                    VStack(spacing: 6) {
-                        Text("Growth history starts with your next scan").font(.headline)
-                        Text("This is the first scan, so there's nothing to compare yet. Scan again after a few days of work to see what grew. A forecast appears once there are at least four weeks of scans.")
-                            .multilineTextAlignment(.center).foregroundStyle(.secondary)
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if h.hasComparison {
+                        comparison(h)
+                    } else {
+                        VStack(spacing: 6) {
+                            Text("Growth history starts with your next scan").font(.headline)
+                            Text("This is the first scan, so there's nothing to compare yet. Scan again after a few days of work to see what grew. A forecast appears once there are at least four weeks of scans.")
+                                .multilineTextAlignment(.center).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity).padding(28)
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4])).foregroundStyle(.quaternary))
                     }
-                    .frame(maxWidth: .infinity).padding(28)
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4])).foregroundStyle(.quaternary))
+                    CleanupsLog(model: model, scroll: proxy)
                 }
-                CleanupsLog(model: model)
+                .padding(20)
             }
-            .padding(20)
         }
         .onAppear { to = max(0, h.scans.count - 1); from = max(0, h.scans.count - 5) }
     }
@@ -280,49 +282,133 @@ struct HistoryView: View {
 /// Every cleanup run, with its receipt. Shown in every History state.
 struct CleanupsLog: View {
     @Bindable var model: AppModel
+    /// The History scroll view, to bring a receipt opened from elsewhere into view.
+    let scroll: ScrollViewProxy
     @State private var open: Set<UUID> = []
+    /// A receipt opened from elsewhere, scrolled to again once its text is shown.
+    @State private var revealing: UUID?
 
     var body: some View {
-        if !model.history.runs.isEmpty {
-            Text("Cleanups").font(.headline)
-            ForEach(model.history.runs) { run in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(run.started.formatted(date: .abbreviated, time: .shortened))
-                        Text(run.summaryText).foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(freedText(run, .mac)) freed · \(run.stillInTrash.bytesText) in the Trash · \(freedText(run, .containerDisk)) inside container VMs")
-                            .monospacedDigit().foregroundStyle(.secondary)
-                        Button(open.contains(run.id) ? "Hide receipt" : "View receipt") { toggle(run.id) }.buttonStyle(.link)
+        VStack(alignment: .leading, spacing: 14) {
+            if !model.history.runs.isEmpty {
+                Text("Cleanups").font(.headline)
+                ForEach(model.history.runs) { run in
+                    VStack(alignment: .leading, spacing: 6) {
+                        row(run)
+                        if open.contains(run.id) {
+                            ReceiptView(model: model, run: run) {
+                                guard revealing == run.id else { return }
+                                revealing = nil
+                                scroll.scrollTo(run.id, anchor: .top)
+                            }
+                        }
                     }
-                    if open.contains(run.id) { ReceiptView(model: model, run: run) }
+                    .id(run.id)
+                    Divider()
                 }
-                Divider()
             }
-            .onAppear { if let id = model.openRunID { open.insert(id); model.openRunID = nil } }
         }
+        // "View its receipt" and "Open in History" can arrive while History is already showing.
+        .onChange(of: model.openRunID, initial: true) { reveal() }
+    }
+
+    /// The run alone: its outcome, free space read before and after it, and each destination.
+    /// Later deletions from the Trash are other intervals, so they're only counted here.
+    private func row(_ run: RunRecord) -> some View {
+        let s = run.summary
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(readingInterval(run)).fontWeight(.medium)
+                Text(s.outcome).foregroundStyle(.secondary)
+                Spacer()
+                Button(open.contains(run.id) ? "Hide receipt" : "View receipt") { toggle(run.id) }.buttonStyle(.link)
+            }
+            Text([s.freeSpace.headline, s.freeSpace.readingsText].compactMap { $0 }.joined(separator: " · "))
+            if let caveat = s.freeSpaceCaveat { Text(caveat).font(.caption).foregroundStyle(.secondary) }
+            Text(s.columns.map { "\($0.title): \($0.amount)" }.joined(separator: " · ")).foregroundStyle(.secondary)
+            if !run.trashDeletions.isEmpty {
+                Text("See the receipt for \(plural(run.trashDeletions.count, "later Trash event")).")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .monospacedDigit()
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func reveal() {
+        guard let id = model.openRunID else { return }
+        model.openRunID = nil
+        guard model.history.runs.contains(where: { $0.id == id }) else { return }
+        open.insert(id)
+        revealing = id
+        // Once the row is laid out; again when its receipt has rendered (above).
+        Task { @MainActor in scroll.scrollTo(id, anchor: .top) }
     }
 
     private func toggle(_ id: UUID) { if open.contains(id) { open.remove(id) } else { open.insert(id) } }
 }
 
-/// A run's receipt, read from the full record (History keeps a compact copy).
+/// A run's receipt, the same text as the saved file, read from the full record (History
+/// keeps a compact copy). A record that only survives compact says so in its first lines.
 struct ReceiptView: View {
     let model: AppModel
     let run: RunRecord
-    @State private var text: String?
+    /// Called once the text is shown.
+    var onRendered: () -> Void = {}
+    @State private var loaded: Loaded?
+
+    /// What the text was built from: a later deletion from the Trash changes it. Cheap to
+    /// compare, unlike the run with its target lists.
+    struct Key: Equatable {
+        var id: UUID
+        var deletions: Int
+        var compact: Bool
+    }
+
+    struct Loaded {
+        var key: Key
+        /// The text in pieces, so a receipt with tens of thousands of lines lays out only
+        /// what's on screen.
+        var chunks: [String]
+        var partial: Bool
+    }
+
+    private var key: Key { Key(id: run.id, deletions: run.trashDeletions.count, compact: run.isCompact) }
 
     var body: some View {
         Group {
-            if let text {
-                Text(text).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+            // A receipt loaded for an earlier version of the run is never shown for this one.
+            if let loaded, loaded.key == key {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(loaded.chunks.indices, id: \.self) { i in
+                        Text(loaded.chunks[i]).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .snapshotMarker(loaded.partial ? "receipt-partial" : "receipt-open")
             } else {
-                ProgressView().controlSize(.small)
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Loading the receipt…").font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
         .padding(8).frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
-        .task(id: run) { text = Receipt.text(await model.fullRun(run)) }
+        .task(id: key) {
+            let key = key
+            let full = await model.fullRun(run)
+            let chunks = await Task.detached(priority: .userInitiated) { Self.chunks(Receipt.text(full)) }.value
+            // Replaced by a newer load (the run changed or the receipt was closed).
+            guard !Task.isCancelled else { return }
+            loaded = Loaded(key: key, chunks: chunks, partial: full.isCompact)
+            onRendered()
+        }
+    }
+
+    nonisolated static func chunks(_ text: String, lines: Int = 200) -> [String] {
+        let all = text.split(separator: "\n", omittingEmptySubsequences: false)
+        return stride(from: 0, to: all.count, by: lines).map { all[$0..<min($0 + lines, all.count)].joined(separator: "\n") }
     }
 }
 
@@ -386,8 +472,7 @@ struct CleanupView: View {
                 }
                 Divider()
                 HStack {
-                    Text("\(plural(plan.steps.count, "step")) · \(plan.expectedText(.mac)) right away, \(plan.expectedText(.trash)) after emptying the Trash, \(plan.expectedText(.containerDisk)) inside container VMs")
-                        .foregroundStyle(.secondary)
+                    Text(footerText(plan)).foregroundStyle(.secondary).monospacedDigit().fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     if let why = model.cleanupBlocked {
                         Text(why).font(.caption).foregroundStyle(Color.warningText)
@@ -398,6 +483,14 @@ struct CleanupView: View {
                 .padding(12)
             }
         }
+    }
+
+    /// Predictions only, each destination on its own: none of them promises free space.
+    private func footerText(_ plan: CleanupPlan) -> String {
+        let parts = Destination.allCases.filter { d in plan.steps.contains { $0.destination == d } }.map { d in
+            "\(d.shortLabel) \(plan.expectedText(d))"
+        }
+        return ([plural(plan.steps.count, "step")] + (parts.isEmpty ? [] : ["predicted: " + parts.joined(separator: " · ")])).joined(separator: " · ")
     }
 
     private func commandText(_ item: Item) -> String {
@@ -454,7 +547,7 @@ struct WelcomeView: View {
     var body: some View {
         VStack(spacing: 14) {
             Text("See where your disk space went").font(.title.weight(.semibold))
-            Text("macstorage measures what each tool, app and project uses, tells you what you'd really get back, and only removes things after showing you exactly what goes. It works offline and never sends anything anywhere.")
+            Text("macstorage measures what each tool, app and project uses and estimates how much you could remove. You review the exact items before cleanup. Everything stays on your Mac.")
                 .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 560)
             VStack(alignment: .leading, spacing: 8) {
                 if model.fullDiskAccess {

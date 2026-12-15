@@ -64,11 +64,40 @@ jobs:
       - name: Screenshots (demo data, both appearances)
         timeout-minutes: 8
         run: |
-          mkdir -p screenshots
+          set -euo pipefail
+          app="dist/$APP_NAME.app/Contents/MacOS/$APP_NAME"
+          states=.github/snapshot-states.txt
+          checker="$RUNNER_TEMP/check-snapshots"
+          swiftc -O scripts/check-snapshots.swift -o "$checker"
+          rm -rf screenshots
           for appearance in light dark; do
-            "dist/$APP_NAME.app/Contents/MacOS/$APP_NAME" --demo --snapshots "$PWD/screenshots/$appearance" --appearance "$appearance"
+            mkdir -p "screenshots/$appearance"
+            "$app" --demo --snapshots "$PWD/screenshots/$appearance" --appearance "$appearance"
+            "$checker" "screenshots/$appearance" "$appearance" "$states"
           done
-          ls -R screenshots | head -60
+          # Negative checks work on copies outside the uploaded folder. refuses <log> <text> <command...>
+          refuses() {
+            local log=$1 text=$2; shift 2
+            if "$@" > "$log" 2>&1; then cat "$log"; echo "::error::Succeeded but should fail: $*"; exit 1; fi
+            cat "$log"
+            grep -qF -- "$text" "$log" || { echo "::error::Failed without saying '$text': $*"; exit 1; }
+          }
+          neg="$RUNNER_TEMP/negative"
+          rm -rf "$neg" && mkdir -p "$neg/sheet"
+          # The tour must fail, and save nothing in place of the sheet, when a sheet it asks for isn't attached.
+          refuses "$neg/sheet.log" "missing attached sheet" "$app" --demo --snapshots "$neg/sheet" --appearance light --check-missing-sheet
+          if [ -n "$(ls -A "$neg/sheet")" ]; then ls -lA "$neg/sheet"; echo "::error::The tour saved images without its sheet"; exit 1; fi
+          # The checker must refuse a missing required PNG, and one that ImageIO can't decode
+          # (its only row uses filter type 5, with valid checksums and data length).
+          mkdir "$neg/images"
+          echo overview > "$neg/states"
+          cp screenshots/light/overview-min-light.png "$neg/images/"
+          refuses "$neg/missing.log" "missing overview-light.png" "$checker" "$neg/images" light "$neg/states"
+          python3 -I -c 'import struct, sys, zlib
+          chunk = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+          sys.stdout.buffer.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+                                  + chunk(b"IDAT", zlib.compress(b"\x05\x00\x00\x00")) + chunk(b"IEND", b""))' > "$neg/images/overview-light.png"
+          refuses "$neg/corrupt.log" "unreadable overview-light.png" "$checker" "$neg/images" light "$neg/states"
 
       - uses: actions/upload-artifact@v4
         with:

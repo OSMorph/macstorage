@@ -22,8 +22,8 @@ public struct Reclaimable: Equatable, Sendable {
 
     public subscript(_ d: Destination) -> Int64 { byDestination[d, default: 0] }
 
-    /// What comes back on the Mac's own disk (right away or via the Trash). Bars and map
-    /// hatching use this: space freed inside a VM disk doesn't shrink the disk file.
+    /// Bars and map hatching cover Mac tools and Trash moves. Reductions inside
+    /// a VM may leave the disk file the same size.
     public var onHost: Int64 { Destination.allCases.filter(\.isOnHost).map { self[$0] }.reduce(0, +) }
 
     mutating func add(_ item: Item) {

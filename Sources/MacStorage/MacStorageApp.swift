@@ -49,7 +49,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             FileHandle.standardError.write(Data("macstorage: \(problem)\n".utf8))
             exit(64)
         }
-        return ModelSlot(AppModel(demo: options.demo))
+        // Finder doesn't repeat the installer's --demo argument on later launches.
+        let preview = Bundle.main.bundleIdentifier == "io.github.osmorph.macstorage.preview"
+        return ModelSlot(AppModel(demo: options.demo || preview))
     }()
 
     func applicationDidFinishLaunching(_ notification: Notification) {

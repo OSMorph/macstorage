@@ -137,7 +137,18 @@ public struct HistoryStore: Sendable {
         let stale = files.compactMap { name -> RunRecord? in
             guard name.hasSuffix(".json"), let id = UUID(uuidString: (name as NSString).deletingPathExtension) else { return nil }
             guard let full = fullRun(id) else { onIncomplete(); return nil }
-            return compact[id] == Self.compacted(full) ? nil : full
+            guard let saved = compact[id], saved == Self.compacted(full) else { return full }
+            // Swift String equality accepts canonically equivalent spellings, but cache
+            // history requires the exact bytes of the reported, planned and measured paths.
+            for (old, new) in zip(saved.steps, full.steps) {
+                if case .clearFolder(_, let a, _) = old.step.item.action,
+                   case .clearFolder(_, let b, _) = new.step.item.action, !a.utf8.elementsEqual(b.utf8) { return full }
+                if let a = old.step.item.resolvedPath, let b = new.step.item.resolvedPath,
+                   !a.utf8.elementsEqual(b.utf8) { return full }
+                if let a = old.cacheSizes, let b = new.cacheSizes,
+                   !a.resolvedRoot.utf8.elementsEqual(b.resolvedRoot.utf8) { return full }
+            }
+            return nil
         }
         for run in stale {
             do { try save(run) }

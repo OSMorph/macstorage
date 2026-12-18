@@ -121,6 +121,43 @@ final class CacheHistoryStoreTests: XCTestCase {
         XCTAssertEqual(store.fullRun(newest.id)?.id, newest.id)
     }
 
+    func testRecoveryRepairsByteChangesToCachePathsOnceAndRetiresAdvice() throws {
+        let composed = "/caf\u{e9}", decomposed = "/cafe\u{301}"
+        func clear(_ root: String) -> Action { .clearFolder(Command("go", ["clean", "-cache"]), root: root, .mac) }
+
+        let store = HistoryStore(folder: folder)
+        var snapshot = example.snapshot, runs = example.history.runs
+        snapshot.owners[0].items[0].action = clear(composed)
+        snapshot.owners[0].items[0].resolvedPath = composed
+        try store.save(snapshot)
+        for i in runs.indices {
+            runs[i].steps[0].step.item.action = clear(composed)
+            runs[i].steps[0].step.item.resolvedPath = composed
+            runs[i].steps[0].cacheSizes?.resolvedRoot = composed
+        }
+        try store.save(runs[1])
+        for (label, reported, planned, measured) in [
+            ("reported", decomposed, composed, composed),
+            ("planned", composed, decomposed, composed),
+            ("measured", composed, composed, decomposed),
+            ("both resolved", composed, decomposed, decomposed),
+            ("all", decomposed, decomposed, decomposed),
+        ] {
+            try store.save(runs[0])
+            XCTAssertNotNil(store.loadHistory().cacheChanges(for: snapshot).first?.advice, label)
+            var changed = runs[0]
+            changed.steps[0].step.item.action = clear(reported)
+            changed.steps[0].step.item.resolvedPath = planned
+            changed.steps[0].cacheSizes?.resolvedRoot = measured
+            try store.journal(changed)
+            XCTAssertEqual(store.recoverJournaledRuns().map(\.id), [changed.id], label)
+
+            let reopened = HistoryStore(folder: folder)
+            XCTAssertTrue(reopened.recoverJournaledRuns().isEmpty, label)
+            XCTAssertNil(reopened.loadHistory().cacheChanges(for: snapshot).first?.advice, label)
+        }
+    }
+
     func testFailedRepairOfIndexedSuccessReportsTheFullJournalForRetry() throws {
         let store = HistoryStore(folder: folder)
         for run in example.history.runs { try store.save(run) }

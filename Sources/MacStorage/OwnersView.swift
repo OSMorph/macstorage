@@ -278,7 +278,7 @@ struct CacheFolderPaths: View {
         VStack(alignment: .leading, spacing: 2) {
             Text("Reported folder · \(reported)")
             if let resolved, !resolved.isEmpty {
-                if resolved != reported { Text("Resolved folder · \(resolved)") }
+                if !resolved.utf8.elementsEqual(reported.utf8) { Text("Resolved folder · \(resolved)") }
             } else {
                 Text("No resolved path was recorded.")
             }

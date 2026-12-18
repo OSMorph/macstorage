@@ -287,7 +287,9 @@ struct TargetList: View {
             let shown = showAll ? matches : Array(matches.prefix(300))
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 1) {
-                    ForEach(shown, id: \.id) { t in
+                    // Distinct path spellings can compare equal as Swift strings.
+                    ForEach(shown.indices, id: \.self) { i in
+                        let t = shown[i]
                         HStack {
                             Text(t.id).font(.system(.caption, design: .monospaced)).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
                                 .help(t.id)

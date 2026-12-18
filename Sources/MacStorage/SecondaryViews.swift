@@ -471,14 +471,18 @@ struct CleanupView: View {
                     }
                 }
                 Divider()
+                // Both texts wrap in the height the footer is given. Fixing their height would make
+                // the window's minimum tall enough to push this footer and the sidebar off screen.
                 HStack {
-                    Text(footerText(plan)).foregroundStyle(.secondary).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+                    Text(footerText(plan)).foregroundStyle(.secondary).monospacedDigit()
                     Spacer()
                     if let why = model.cleanupBlocked {
                         Text(why).font(.caption).foregroundStyle(Color.warningText)
                     }
                     Button("Preview cleanup…", action: model.openPreview).buttonStyle(.borderedProminent)
                         .disabled(plan.steps.isEmpty || model.cleanupBlocked != nil).keyboardShortcut(.defaultAction)
+                        .fixedSize()
+                        .snapshotMarker("cleanup-preview-button")
                 }
                 .padding(12)
             }
@@ -547,7 +551,7 @@ struct WelcomeView: View {
     var body: some View {
         VStack(spacing: 14) {
             Text("See where your disk space went").font(.title.weight(.semibold))
-            Text("macstorage measures what each tool, app and project uses and estimates how much you could remove. You review the exact items before cleanup. Everything stays on your Mac.")
+            Text("macstorage measures what each tool, app and project uses and estimates how much you could remove. You review the exact items before cleanup. Your scans and records stay on this Mac.")
                 .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 560)
             VStack(alignment: .leading, spacing: 8) {
                 if model.fullDiskAccess {

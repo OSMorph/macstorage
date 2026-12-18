@@ -286,11 +286,8 @@ final class AppModel {
 
     private func refreshPlan() { currentPlan = makePlan() }
 
-    /// The sidebar badge: ticked automatic items plus Review items with picks. Cheap enough
-    /// to compute on every render, unlike building the plan.
-    var cleanupCount: Int {
-        selected.subtracting(actedOn).count + picks.values.filter { !$0.isEmpty }.count
-    }
+    /// A partial scan can omit an item that was previously selected.
+    var cleanupCount: Int { currentPlan?.steps.count ?? 0 }
 
     func openPreview() {
         guard cleanupBlocked == nil, let plan = makePlan(), !plan.steps.isEmpty else { return }
@@ -319,7 +316,9 @@ final class AppModel {
             }
             let record: RunRecord
             if demo {
-                record = await DemoExecutor.run(plan, stop: stop, progress: report)
+                let previous = history.runs.first
+                let lastEvent = previous?.trashDeletions.last?.date ?? previous?.finished ?? Demo.scanDate
+                record = await DemoExecutor.run(plan, started: lastEvent.addingTimeInterval(20 * 60), stop: stop, progress: report)
             } else {
                 record = await CleanupExecutor(tools: Shell(tools: await locator())).run(plan, stop: stop, progress: report, journal: journal)
             }
@@ -390,7 +389,14 @@ final class AppModel {
         // is added to the full record, not the compact copy History loaded.
         let (deletion, full) = await offload {
             let full = useMemory ? run : store.fullRun(run.id) ?? run
-            return (demo ? Demo.trashDeletion(chosen, in: full, date: .now) : CleanupExecutor.confirmedTrashDeletion(chosen), full)
+            let deletion: RunRecord.TrashDeletion
+            if demo {
+                let lastEvent = full.trashDeletions.last?.date ?? full.finished
+                deletion = Demo.trashDeletion(chosen, in: full, date: lastEvent.addingTimeInterval(10 * 60))
+            } else {
+                deletion = CleanupExecutor.confirmedTrashDeletion(chosen)
+            }
+            return (deletion, full)
         }
         var updated = full
         updated.trashDeletions.append(deletion)
@@ -504,7 +510,7 @@ enum FullDiskAccess {
 /// are canned). Docker images are skipped as if the re-check found a changed list, to show
 /// that path.
 enum DemoExecutor {
-    static func run(_ plan: CleanupPlan, stop: StopSignal, progress: @Sendable @escaping (Int, StepOutcome?) -> Void) async -> RunRecord {
+    static func run(_ plan: CleanupPlan, started: Date, stop: StopSignal, progress: @Sendable @escaping (Int, StepOutcome?) -> Void) async -> RunRecord {
         var results: [RunRecord.StepResult] = []
         for (i, step) in plan.steps.enumerated() {
             if stop.isStopped { results.append(.init(step: step, outcome: .notRun(reason: "Cleanup was stopped before this step."))); continue }
@@ -530,6 +536,6 @@ enum DemoExecutor {
             results.append(result)
             progress(i, result.outcome)
         }
-        return RunRecord(started: .now, finished: .now, steps: results, freeSpace: Demo.walkthroughFreeSpace)
+        return RunRecord(started: started, finished: started.addingTimeInterval(90), steps: results, freeSpace: Demo.walkthroughFreeSpace)
     }
 }

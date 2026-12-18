@@ -93,9 +93,9 @@ struct ItemTable: View {
                     Text("0 bytes").foregroundStyle(.secondary)
                 } else {
                     HStack(spacing: 4) {
-                        if i.reclaimableIsUpperBound { Text("at most") }
+                        if i.reclaimableIsUpperBound { Text("≤").accessibilityLabel("At most") }
                         MeasureText(measure: i.reclaimable)
-                        if i.action.destination == .containerDisk { Text("in a container VM").font(.caption2).foregroundStyle(.secondary) }
+                        if i.action.destination == .containerDisk { Text(Destination.containerDisk.shortLabel).font(.caption2).foregroundStyle(.secondary) }
                     }
                 }
             }.width(170)

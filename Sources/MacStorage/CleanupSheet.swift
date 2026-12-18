@@ -364,7 +364,11 @@ struct ResultsPhase: View {
             OutcomeIcon(outcome: r.outcome, leftSome: !r.leftAlone.isEmpty).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text("\(r.step.ownerName) · \(r.step.item.name)").fontWeight(.medium)
-                Text("\(r.outcomeLabel) · \(r.effectText)").monospacedDigit().foregroundStyle(.secondary)
+                if case .notRun(let why) = r.outcome {
+                    Text("\(r.outcomeLabel) · \(why)").foregroundStyle(.secondary)
+                } else {
+                    Text("\(r.outcomeLabel) · \(r.effectText)").monospacedDigit().foregroundStyle(.secondary)
+                }
                 if let scope = r.scopeText { Text(scope).font(.caption).foregroundStyle(.secondary) }
                 switch r.outcome {
                 case .skipped(let why):
@@ -377,11 +381,9 @@ struct ResultsPhase: View {
                     }
                 case .partial(_, let problems):
                     ForEach(problems, id: \.self) { Text($0).font(.caption).foregroundStyle(Color.warningText).textSelection(.enabled) }
-                case .notRun(let why):
-                    Text(why + " Nothing was changed.").font(.caption).foregroundStyle(.secondary)
                 case .failed(let e):
                     Text(e).font(.caption).foregroundStyle(Color.errorText).textSelection(.enabled)
-                case .done:
+                case .done, .notRun:
                     EmptyView()
                 }
                 if !r.leftAlone.isEmpty {
@@ -410,10 +412,10 @@ struct ResultsPhase: View {
     }
 }
 
-/// "Dec 15, 2026, 10:02 – 10:14 AM": when a pair of free-space readings was taken.
+/// Without a closing reading, the last journal checkpoint may not be the end of the run.
 func readingInterval(_ run: RunRecord) -> String {
     let start = run.started, end = run.finished
-    guard let after = run.freeSpace?.after, after >= 0 else { return start.formatted(date: .abbreviated, time: .shortened) }
+    guard let after = run.freeSpace?.after, after >= 0 else { return "Started \(start.formatted(date: .abbreviated, time: .shortened))" }
     return (min(start, end)..<max(start, end)).formatted(date: .abbreviated, time: .shortened)
 }
 

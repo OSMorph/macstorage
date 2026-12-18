@@ -250,7 +250,7 @@ public enum Demo {
             if scenario == .failed, step.item.kind == .nixDeadPaths {
                 stopped = true
                 let problem = "error: cannot delete path '\(step.approvedTargets[1].id)' since it is still alive. To find out why, use: nix-store --query --roots and nix-store --query --referrers-closure / error: 1 of 3 approved store paths could not be deleted because another profile started using it after the scan"
-                return .init(step: step, outcome: .failed(error: problem + " The tool may have removed some targets before it failed; scan again to see what's left."),
+                return .init(step: step, outcome: .failed(error: problem + ". The tool may have removed some targets before it failed. Scan again to see what's left."),
                              executed: [command + "   [failed: \(problem)]"])
             }
             return .init(step: step, outcome: .done(measured: measured[step.item.kind]), executed: [command])

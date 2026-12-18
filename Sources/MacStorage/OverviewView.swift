@@ -46,7 +46,7 @@ struct OverviewView: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(formatBytes(s.disk.used)).font(.system(size: 34, weight: .semibold)).monospacedDigit()
                 Text("used of \(formatBytes(s.disk.total))").foregroundStyle(.secondary)
-                Text("· \(formatBytes(s.disk.free)) free, plus \(formatBytes(s.disk.purgeable)) macOS can purge on its own").foregroundStyle(.tertiary)
+                Text("· \(formatBytes(s.disk.free)) free, plus \(formatBytes(s.disk.purgeable)) macOS can purge on its own").foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 if let f = model.history.forecast() {

@@ -104,6 +104,7 @@ final class ModelSlot {
 }
 
 /// The main window's content. A new model brings new views, so no view state carries over.
+/// Both sizes are of the window's whole content view, toolbar included.
 struct MainContent: View {
     static let defaultSize = CGSize(width: 1280, height: 860)
     static let minimumSize = CGSize(width: 1040, height: 700)
@@ -112,7 +113,23 @@ struct MainContent: View {
     var body: some View {
         RootView(model: slot.model)
             .id(ObjectIdentifier(slot.model))
-            .frame(minWidth: Self.minimumSize.width, minHeight: Self.minimumSize.height)
+            .background(WindowMinimum(size: Self.minimumSize))
+    }
+}
+
+/// Sets the minimum on the window itself. A SwiftUI minimum applies below the toolbar, which
+/// the content view spans, so it would make the window taller than `size`.
+private struct WindowMinimum: NSViewRepresentable {
+    let size: CGSize
+    func makeNSView(context: Context) -> Setter { Setter(size) }
+    func updateNSView(_ view: Setter, context: Context) {}
+
+    final class Setter: NSView {
+        let size: CGSize
+        init(_ size: CGSize) { self.size = size; super.init(frame: .zero) }
+        required init?(coder: NSCoder) { nil }
+        override func viewDidMoveToWindow() { window?.contentMinSize = size }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 }
 
@@ -241,7 +258,7 @@ struct SnapshotTour {
         log("no window appeared; creating one")
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: MainContent.defaultSize), styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
-        // Sized by the window down to the content's minimum, like the app's own window.
+        // Resizable down to the same minimum as the app's own window.
         let host = NSHostingView(rootView: MainContent(slot: slot))
         host.sizingOptions = .minSize
         window.contentView = host
@@ -312,7 +329,6 @@ struct SnapshotTour {
         // no cleanup yet. Taken before the demo cleanup so the two states don't mix.
         guard let full = model.snapshot else { throw Failure(description: "the demo has no scan") }
         var partial = full
-        partial.date = .now
         partial.owners.removeAll { ["docker", "git"].contains($0.id) }
         partial.folders = [:]
         partial.coverage.removeAll { $0.area.hasPrefix("Docker") || $0.area.hasPrefix("Home folder") }
@@ -433,7 +449,7 @@ struct SnapshotTour {
         let expected: Set<String>, unexpected: Set<String>
         switch surface {
         case .window(let root, let also):
-            expected = also.union([root])
+            expected = also.union(root == "cleanup" ? [root, "cleanup-preview-button"] : [root])
             unexpected = found.intersection(Self.roots).subtracting([root])
         case .sheet(let marker):
             expected = [marker]
@@ -450,7 +466,12 @@ struct SnapshotTour {
     private static func markers(in view: NSView) -> Set<String> {
         var found = Set<String>(), views = [view]
         while let v = views.popLast() {
-            if let marker = v as? SnapshotMarkerView, marker.window === view.window, !marker.isHiddenOrHasHiddenAncestor { found.insert(marker.name) }
+            if let marker = v as? SnapshotMarkerView, marker.window === view.window, !marker.isHiddenOrHasHiddenAncestor {
+                // The model can open the sheet even if a long list pushes Preview out of reach.
+                if marker.name != "cleanup-preview-button" || (!marker.bounds.isEmpty && marker.visibleRect.contains(marker.bounds)) {
+                    found.insert(marker.name)
+                }
+            }
             views += v.subviews
         }
         return found

@@ -87,17 +87,25 @@ jobs:
           # The tour must fail, and save nothing in place of the sheet, when a sheet it asks for isn't attached.
           refuses "$neg/sheet.log" "missing attached sheet" "$app" --demo --snapshots "$neg/sheet" --appearance light --check-missing-sheet
           if [ -n "$(ls -A "$neg/sheet")" ]; then ls -lA "$neg/sheet"; echo "::error::The tour saved images without its sheet"; exit 1; fi
-          # The checker must refuse a missing required PNG, and one that ImageIO can't decode
-          # (its only row uses filter type 5, with valid checksums and data length).
+          # Some versions of ImageIO accept undefined filters. Either decoder may reject them.
           mkdir "$neg/images"
           echo overview > "$neg/states"
           cp screenshots/light/overview-min-light.png "$neg/images/"
           refuses "$neg/missing.log" "missing overview-light.png" "$checker" "$neg/images" light "$neg/states"
-          python3 -I -c 'import struct, sys, zlib
+          # rgb <filter>... writes a 1-pixel-wide black RGB PNG with one row per filter type given.
+          rgb() {
+            python3 -I -c 'import struct, sys, zlib
           chunk = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
-          sys.stdout.buffer.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-                                  + chunk(b"IDAT", zlib.compress(b"\x05\x00\x00\x00")) + chunk(b"IEND", b""))' > "$neg/images/overview-light.png"
+          rows = b"".join(bytes([int(f), 0, 0, 0]) for f in sys.argv[1:])
+          sys.stdout.buffer.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, len(sys.argv) - 1, 8, 2, 0, 0, 0))
+                                  + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))' "$@" > "$neg/images/overview-light.png"
+          }
+          rgb 0  # control: the same PNG with filter type 0 must pass
+          "$checker" "$neg/images" light "$neg/states"
+          rgb 5
           refuses "$neg/corrupt.log" "unreadable overview-light.png" "$checker" "$neg/images" light "$neg/states"
+          rgb 0 5
+          refuses "$neg/later.log" "unreadable overview-light.png" "$checker" "$neg/images" light "$neg/states"
 
       - uses: actions/upload-artifact@v4
         with:

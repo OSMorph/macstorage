@@ -73,8 +73,49 @@ case $revision in *[!0-9A-Za-z._+-]*) fail "revision may only use letters, digit
 # Build, wrap, sign and check, all in a fresh private folder
 stage=$(mktemp -d "${TMPDIR:-/tmp}/macstorage-preview.XXXXXX")
 echo "Building $src (revision $revision). This can take a few minutes."
-swift build -c release --product MacStorage --package-path "$src" --scratch-path "$stage/build"
-bin=$(swift build -c release --package-path "$src" --scratch-path "$stage/build" --show-bin-path)
+
+# Some Command Line Tools lack the compiler plugin their default SDK needs for SwiftUI's @State.
+# Keep an explicit SDKROOT. Otherwise test the default first, then installed SDKs newest first.
+with_sdk() {
+  local selected=$1
+  shift
+  if [ -n "$selected" ]; then SDKROOT=$selected "$@"; else "$@"; fi
+}
+probe_swiftui() { with_sdk "$1" swiftc -swift-version 6 -typecheck "$stage/probe.swift"; }
+installed_sdks() { # newest first
+  local dev p v major minor
+  dev=$(xcode-select -p)
+  for p in "$dev"/SDKs/MacOSX[0-9]*.sdk "$dev"/Platforms/MacOSX.platform/Developer/SDKs/MacOSX[0-9]*.sdk; do
+    [ -d "$p" ] || continue
+    v=${p##*/MacOSX}
+    IFS=. read -r major minor _ <<< "${v%.sdk}"
+    case $major$minor in *[!0-9]*) continue ;; esac
+    printf '%s %s %s\n' "$major" "${minor:-0}" "$p"
+  done | sort -k1,1nr -k2,2nr | cut -d ' ' -f 3-
+}
+sdk=""
+if [ -z "${SDKROOT:-}" ]; then
+  cat > "$stage/probe.swift" <<'SWIFT'
+import SwiftUI
+struct Probe: View {
+    @State private var on = false
+    var body: some View { Text(on ? "on" : "off") }
+}
+SWIFT
+  if ! probe_swiftui "" 2> "$stage/probe.log"; then
+    while IFS= read -r p; do
+      if probe_swiftui "$p" 2>/dev/null; then sdk=$p; break; fi
+    done < <(installed_sdks)
+    if [ -z "$sdk" ]; then
+      sed 's/^/  /' "$stage/probe.log" >&2
+      fail "no macOS SDK in $(xcode-select -p) passed the SwiftUI check. Update Command Line Tools in Software Update, or finish Xcode setup and select its command line tools in Xcode Settings → Locations."
+    fi
+    echo "The default macOS SDK can't build SwiftUI apps with this Swift. Using $sdk."
+  fi
+fi
+
+with_sdk "$sdk" swift build -c release --product MacStorage --package-path "$src" --scratch-path "$stage/build"
+bin=$(with_sdk "$sdk" swift build -c release --package-path "$src" --scratch-path "$stage/build" --show-bin-path)
 app=$("$src/scripts/bundle-app.sh" "$bin/MacStorage" "$name" "$bundle_id" "0.0.0-local" \
   "$(date -u +%Y%m%d.%H%M%S)" "$revision" "$stage")
 codesign --force --sign - --identifier "$bundle_id" "$app"

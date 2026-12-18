@@ -27,7 +27,9 @@ To try it without touching anything, launch it with sample data: `open /Applicat
 
 ### Try a local preview
 
-On macOS 15 or later with Xcode 16 or newer or its Command Line Tools, open the source folder in Finder and double-click `scripts/install-local.command`. It builds and signs the app locally, then opens `~/Applications/MacStorage Preview.app`. The preview always uses sample data, even when reopened from Finder. It leaves the regular app and its history alone.
+On macOS 15 or later with Swift 6 or newer, open the source folder in Finder and double-click `scripts/install-local.command`. It builds and signs the app locally, then opens `~/Applications/MacStorage Preview.app`. The preview always uses sample data, even when reopened from Finder. It leaves the regular app and its history alone.
+
+The installer checks whether your selected developer tools can build SwiftUI views. If the default macOS SDK fails that check, the installer tries the other SDKs bundled with those tools, newest first. It reports which SDK it uses and leaves your system settings alone. Running the tests may require full Xcode because some Command Line Tools releases omit XCTest.
 
 To update, quit the preview and double-click the script again. Each build can take a few minutes. A failed build keeps the previous preview. For a source copy without `.git`, you can put the commit ID in a `REVISION` file next to `Package.swift`.
 

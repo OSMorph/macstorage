@@ -238,18 +238,37 @@ struct SnapshotTour {
         NSApp.terminate(nil)
     }
 
-    /// The app's window, or one made for the tour if none appeared (headless CI sessions).
+    /// The tour captures the whole content view even when it extends below the display.
+    private final class TourWindow: NSWindow {
+        override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+    }
+
     private static func mainWindow(_ slot: ModelSlot) async -> NSWindow {
-        for _ in 0..<20 {
-            if let w = NSApp.windows.first(where: { $0.isVisible && $0.sheetParent == nil && $0.contentView != nil }) { return w }
-            try? await Task.sleep(for: .milliseconds(250))
+        var scene: NSWindow?
+        for attempt in 0...20 {
+            if attempt > 0 { try? await Task.sleep(for: .milliseconds(250)) }
+            scene = NSApp.windows.first { $0.isVisible && $0.sheetParent == nil && $0.contentView != nil }
+            if scene != nil { break }
         }
-        log("no window appeared; creating one")
+        let visible = (scene?.screen ?? NSScreen.main)?.visibleFrame
+        let size = MainContent.defaultSize
+        let geometry = "visible screen \(visible.map { "\($0.size)" } ?? "unavailable"), requested \(size)"
+        if let scene, let visible, visible.width >= size.width, visible.height >= size.height {
+            log("using SwiftUI window (\(geometry))")
+            return scene
+        }
+        let reason = scene == nil ? "no window appeared" : "default size won't fit"
+        log("using tour window (\(reason), \(geometry))")
+        // Both hosts observe the same slot. Detach the scene before it can present a second sheet.
+        scene?.orderOut(nil)
+        scene?.contentView = nil
+
         // Like the app's own window, the content view spans the toolbar from the start, so the
         // content size is the whole window's and adding the toolbar later doesn't change it.
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: MainContent.defaultSize),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-                              backing: .buffered, defer: false)
+        let window = TourWindow(contentRect: NSRect(origin: .zero, size: size),
+                                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                                backing: .buffered, defer: false)
+        if let visible { window.setFrameTopLeftPoint(NSPoint(x: visible.minX, y: visible.maxY)) }
         let host = NSHostingView(rootView: MainContent(slot: slot))
         // Pass MainContent's minimum through to the fallback window.
         host.sizingOptions = [.minSize]

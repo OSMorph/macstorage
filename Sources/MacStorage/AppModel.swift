@@ -43,12 +43,21 @@ final class AppModel {
     let demo: Bool
     private(set) var snapshot: Snapshot? {
         didSet {
+            // Even a refreshed list with the same scan date and owner totals is no longer
+            // the saved observation. Only a load or a successful save can establish that.
+            scanSource = .live
+            cacheChanges = []
             refreshPlan()
             // Levels measured for another scan, or during a first scan, don't match this one.
             if oldValue?.date != snapshot?.date || oldValue?.isPartial != snapshot?.isPartial { forgetMeasuredFolders() }
         }
     }
+    private enum ScanSource { case saved, unsaved, live }
+    @ObservationIgnored private var scanSource = ScanSource.live
+    // A new scan can't rule out an unreadable cleanup attempt. Only recovery can.
+    @ObservationIgnored private var incompleteRecovery = false
     private(set) var history = History()
+    private(set) var cacheChanges: [CacheChange] = []
     /// What cleanups since the snapshot changed: cleaned and partly cleaned items, and
     /// picked entries already in the Trash. Derived from History, so it survives relaunches.
     private(set) var cleanupState = CleanupState() { didSet { refreshPlan() } }
@@ -68,6 +77,8 @@ final class AppModel {
     var search = ""
     /// A run History should open (from "View its receipt" or the results).
     var openRunID: UUID?
+    /// A cache History should reveal, consumed once by the view.
+    var openCacheID: String?
 
     /// Automatic items ticked in Cleanup, and the entries picked for Review items.
     var selected: Set<String> = [] { didSet { refreshPlan() } }
@@ -97,6 +108,7 @@ final class AppModel {
     private(set) var fullDiskAccess: Bool
 
     private var scanTask: Task<Void, Never>?
+    private var savingScan = false
     /// Identifies the scan in progress, so late progress from a stopped scan is ignored.
     private var scanID = UUID()
     private var scanStop = StopSignal()
@@ -133,18 +145,39 @@ final class AppModel {
         return unsavedRuns.isEmpty
     }
 
-    init(demo: Bool, scenario: Demo.Scenario? = nil) {
+    init(demo: Bool, scenario: Demo.Scenario? = nil, cacheScenario: Demo.CacheScenario? = nil) {
         self.demo = demo
         fullDiskAccess = demo || FullDiskAccess.isGranted
         if demo {
-            // The small receipt examples don't need the walkthrough's large target lists.
-            if let scenario { load(Demo.exampleSnapshot(), history: Demo.exampleHistory(scenario)) }
-            else { load(Demo.snapshot(), history: Demo.history()) }
+            // The small examples don't need the walkthrough's large target lists.
+            if let cacheScenario {
+                let example = Demo.cacheExample(cacheScenario)
+                load(example.snapshot, history: example.history)
+            } else if let scenario {
+                load(Demo.exampleSnapshot(), history: Demo.exampleHistory(scenario))
+            } else {
+                load(Demo.snapshot(), history: Demo.history())
+            }
             loading = false
         } else {
             let store = store
             Task {
-                let (saved, history) = await offload { store.recoverJournaledRuns(); return (store.loadSnapshot(), store.loadHistory()) }
+                let (saved, history, missing, incomplete) = await offload {
+                    var incomplete = false
+                    let recovered = store.recoverJournaledRuns { incomplete = true }
+                    var history = store.loadHistory()
+                    // Recovery can read a journal but fail to add it to History. That
+                    // attempt still counts, just like a run we couldn't save this session.
+                    let indexed = Set(history.runs.map(\.id))
+                    let missing = recovered.filter { !indexed.contains($0.id) }
+                    if !missing.isEmpty {
+                        history.runs += missing
+                        history.runs.sort { $0.started > $1.started }
+                    }
+                    return (store.loadSnapshot(), history, missing.map(\.id), incomplete)
+                }
+                incompleteRecovery = incomplete
+                for id in missing { unsavedRuns[id] = "A recovered cleanup record couldn't be added to History." }
                 if let saved { load(saved, history: history) } else { self.history = history }
                 loading = false
             }
@@ -158,14 +191,21 @@ final class AppModel {
     var accounting: Accounting? { snapshot.map { Accounting($0, cleaned: Set(cleaned.keys), partlyCleaned: Set(cleanupState.partlyCleaned.keys)) } }
     var isRunning: Bool { if case .running? = sheet { true } else { false } }
 
-    private func load(_ snapshot: Snapshot, history: History) {
+    private func load(_ snapshot: Snapshot, history: History, source: ScanSource = .saved) {
         self.snapshot = snapshot
         self.history = history
+        scanSource = source
+        updateCacheChanges()
         cleanupState = CleanupState(runs: history.runs, after: snapshot.date)
         dropRemovedPicks()
         // Safe items start ticked, except what a cleanup since this scan cleaned or skipped.
         selected = Set(snapshot.owners.flatMap(\.items).filter { $0.tier == .safe && $0.isAutomaticCleanup }.map(\.id))
             .subtracting(actedOn).subtracting(cleanupState.skipped)
+    }
+
+    private func updateCacheChanges() {
+        guard !incompleteRecovery, scanSource == .saved, let snapshot, !isRunning else { return }
+        cacheChanges = history.cacheChanges(for: snapshot, unsavedRunIDs: Set(unsavedRuns.keys))
     }
 
     /// Picked entries already in the Trash can't be picked again.
@@ -196,7 +236,7 @@ final class AppModel {
     /// Scans in the background. The first scan shows results as each area finishes;
     /// later scans keep showing the previous one until the new one is done.
     func scan() {
-        guard scanning == nil, sheet == nil, !demo else { return }
+        guard !loading, scanning == nil, !savingScan, sheet == nil, !demo else { return }
         refreshAccess()
         let fda = fullDiskAccess, id = UUID(), stop = StopSignal(), firstScan = snapshot == nil || snapshot?.isPartial == true
         scanID = id
@@ -212,6 +252,7 @@ final class AppModel {
                 }
             }
             guard scanID == id else { return }
+            scanID = UUID() // Ignore late progress while the completed scan is being saved.
             scanning = nil
             if result.isPartial { return keepPartial(result) }
             await save(result)
@@ -231,27 +272,38 @@ final class AppModel {
 
     private func keepPartial(_ partial: Snapshot) {
         guard snapshot == nil || snapshot?.isPartial == true else { return }
-        load(partial, history: history)
+        load(partial, history: history, source: .live)
     }
 
-    private func save(_ result: Snapshot) async {
-        let store = store
+    private func save(_ result: Snapshot, retry: Bool = false) async {
+        savingScan = true
+        defer { savingScan = false }
+        let store = store, unsavedAtStart = Set(unsavedRuns.keys)
         let outcome: Result<History, Error> = await offload {
             Result<History, Error> { try store.save(result); return store.loadHistory() }
         }
         switch outcome {
         case .success(let saved):
             scanSaveError = nil
+            pendingScan = nil
             // Runs whose record couldn't be saved stay as they are in memory (complete),
-            // replacing any older copy on disk; they're still offered for retry.
+            // even if a run retry just finished while this scan was being saved.
+            let unsaved = unsavedAtStart.union(unsavedRuns.keys)
             var merged = saved
-            merged.runs.removeAll { unsavedRuns[$0.id] != nil }
-            merged.runs += history.runs.filter { unsavedRuns[$0.id] != nil }
+            merged.runs.removeAll { unsaved.contains($0.id) }
+            merged.runs += history.runs.filter { unsaved.contains($0.id) }
             merged.runs.sort { $0.started > $1.started }
-            load(result, history: merged)
+            if retry {
+                // Keep checkbox changes and any re-listed items made since the failure.
+                history = merged
+                if scanSource == .unsaved { scanSource = .saved }
+                updateCacheChanges()
+            } else {
+                load(result, history: merged)
+            }
         case .failure(let error):
-            scanSaveError = "This scan couldn't be saved (\(error.localizedDescription)). It's shown, but History won't include it."
-            load(result, history: history)
+            scanSaveError = "This scan couldn't be saved in full (\(error.localizedDescription)). You can still view its results."
+            if !retry { load(result, history: history, source: .unsaved) }
             pendingScan = result
         }
     }
@@ -260,9 +312,10 @@ final class AppModel {
     private var pendingScan: Snapshot?
 
     func retrySaveScan() {
-        guard let scan = pendingScan else { return }
-        pendingScan = nil
-        Task { await save(scan) }
+        Task {
+            guard let scan = pendingScan, scanning == nil, !savingScan, sheet == nil else { return }
+            await save(scan, retry: true)
+        }
     }
 
     /// Cleanup only runs from a recent, complete scan: targets from an old one may be stale,
@@ -270,7 +323,7 @@ final class AppModel {
     static let maxScanAge: TimeInterval = 24 * 3600
     var cleanupBlocked: String? {
         guard !demo, let snapshot else { return demo ? nil : "Scan first." }
-        if scanning != nil { return "Wait for the scan to finish." }
+        if scanning != nil || savingScan { return "Wait for the scan to finish." }
         if snapshot.isPartial { return "This scan was stopped before it finished. Scan again before cleaning up." }
         if Date().timeIntervalSince(snapshot.date) > Self.maxScanAge { return "The last scan is more than a day old. Scan again before cleaning up, so the lists are current." }
         return nil
@@ -302,6 +355,7 @@ final class AppModel {
         stopSignal = StopSignal()
         stopping = false
         journalFailed = false
+        cacheChanges.removeAll { change in plan.steps.contains { $0.id == change.id } }
         sheet = .running(plan, current: 0, outcomes: Array(repeating: nil, count: plan.steps.count))
         let stop = stopSignal, store = store, demo = demo
         Task {
@@ -320,9 +374,11 @@ final class AppModel {
             }
             let record: RunRecord
             if demo {
-                record = await DemoExecutor.run(plan, started: Demo.nextRunStart(after: history.runs), stop: stop, progress: report)
+                let start = Demo.nextRunStart(after: history.runs, scan: snapshot?.date ?? Demo.scanDate)
+                record = await DemoExecutor.run(plan, started: start, stop: stop, progress: report)
             } else {
-                record = await CleanupExecutor(tools: Shell(tools: await locator())).run(plan, stop: stop, progress: report, journal: journal)
+                let executor = CleanupExecutor(tools: Shell(tools: await locator()), fullDiskAccess: fullDiskAccess)
+                record = await executor.run(plan, stop: stop, progress: report, journal: journal)
             }
             await finish(record)
         }
@@ -350,6 +406,7 @@ final class AppModel {
         await persistLatest(run)
         stopping = false
         sheet = .results(run)
+        updateCacheChanges()
         finishedBusyWork(saved: unsavedRuns.isEmpty)
     }
 
@@ -367,6 +424,7 @@ final class AppModel {
             let record = history.runs.first { $0.id == run.id } ?? run
             let error: String? = await offload { do { try store.save(record); return nil } catch { return error.localizedDescription } }
             unsavedRuns[run.id] = error.map { "This cleanup's record couldn't be saved (\($0)). The cleanup itself is done." }
+            updateCacheChanges()
         }
         lastSave = saving
         await saving.value
@@ -434,7 +492,10 @@ final class AppModel {
     func refresh(_ itemID: String) async -> Bool {
         guard let snapshot, let o = snapshot.owners.firstIndex(where: { $0.items.contains { $0.id == itemID } }),
               let i = snapshot.owners[o].items.firstIndex(where: { $0.id == itemID }) else { return false }
-        if !demo {
+        if demo {
+            scanSource = .live
+            cacheChanges = []
+        } else {
             let context = ScanContext(tools: Shell(tools: await locator()), fullDiskAccess: fullDiskAccess)
             guard let fresh = await LanguageCachesProvider.refreshed(snapshot.owners[o].items[i], context),
                   let current = self.snapshot, current.date == snapshot.date, current.owners.indices.contains(o),
@@ -447,6 +508,12 @@ final class AppModel {
     }
 
     // MARK: Navigation
+
+    func showCacheHistory(_ itemID: String) {
+        openRunID = nil
+        openCacheID = itemID
+        section = .history
+    }
 
     func show(owner id: String, item: String? = nil) {
         section = .owners

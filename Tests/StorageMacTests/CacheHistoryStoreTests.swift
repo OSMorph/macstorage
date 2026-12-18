@@ -1,0 +1,91 @@
+import Foundation
+import StorageCore
+@testable import StorageMac
+import XCTest
+
+final class CacheHistoryStoreTests: XCTestCase {
+    private let folder = FileManager.default.temporaryDirectory.appending(path: "cache-history-\(UUID())")
+    private let example = Demo.cacheExample(.growth)
+
+    override func tearDownWithError() throws { try FileManager.default.removeItem(at: folder) }
+
+    func testSameSecondReplacementKeepsTheOldPairOnEitherWriteFailureAndRetriesOnce() throws {
+        var old = example.snapshot
+        for (i, bytes) in [Int64(400_000_000), 3_600_000_000].enumerated() {
+            old.owners[0].items[i].onDisk = .bytes(bytes)
+            old.owners[0].items[i].reclaimable = .bytes(bytes)
+            old.owners[0].items[i].targets[0].bytes = bytes
+        }
+        XCTAssertEqual(ScanSummary(old), ScanSummary(example.snapshot))
+        var replacement = example.snapshot
+        replacement.date.addTimeInterval(0.65)
+
+        for file in ["history.json", "latest-scan.json"] {
+            let store = HistoryStore(folder: folder.appending(path: file))
+            for run in example.history.runs { try store.save(run) }
+            try store.save(old)
+            let prior = store.loadHistory()
+            XCTAssertNil(prior.cacheChanges(for: old).first?.advice)
+
+            // Block only this file's atomic replacement, leaving the other writable.
+            let path = store.folder.appending(path: file).path
+            try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: path)
+            XCTAssertThrowsError(try store.save(replacement), file)
+            try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: path)
+
+            let reopened = HistoryStore(folder: store.folder)
+            let saved = try XCTUnwrap(reopened.loadSnapshot())
+            XCTAssertEqual(saved, old, file)
+            XCTAssertEqual(reopened.loadHistory(), prior, file)
+            XCTAssertNil(reopened.loadHistory().cacheChanges(for: saved).first?.advice, file)
+
+            try reopened.save(replacement)
+            let retried = try XCTUnwrap(store.loadSnapshot())
+            XCTAssertEqual(retried, example.snapshot)
+            XCTAssertEqual(store.loadHistory().scans, [ScanSummary(old), ScanSummary(retried)])
+            XCTAssertTrue(store.loadHistory().cacheChanges(for: retried).isEmpty)
+
+            var later = example.snapshot
+            later.date.addTimeInterval(5)
+            try reopened.save(later)
+            let latest = try XCTUnwrap(store.loadSnapshot())
+            XCTAssertEqual(latest, later)
+            XCTAssertNotNil(store.loadHistory().cacheChanges(for: latest).first?.advice)
+        }
+    }
+
+    func testMissingRunsSupportsCompactHistoryButListingFailureReportsIncompleteRecovery() throws {
+        let store = HistoryStore(folder: folder)
+        for run in example.history.runs { try store.save(HistoryStore.compacted(run)) }
+        try store.save(example.snapshot)
+        XCTAssertTrue(store.recoverJournaledRuns { XCTFail("no journal directory yet") }.isEmpty)
+        let saved = try XCTUnwrap(store.loadSnapshot())
+        XCTAssertEqual(store.loadHistory().cacheChanges(for: saved).first?.intervals.last?.increase, 2_300_000_000)
+
+        let runs = folder.appending(path: "Runs")
+        try FileManager.default.createDirectory(at: runs, withIntermediateDirectories: false)
+        try FileManager.default.setAttributes([.posixPermissions: 0o311], ofItemAtPath: runs.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runs.path) }
+        var incomplete = false
+        XCTAssertTrue(store.recoverJournaledRuns { incomplete = true }.isEmpty)
+        XCTAssertTrue(incomplete)
+    }
+
+    func testUnreadableJournalReportsGapWithoutLosingReadableRunsAndRecoversWhenRepaired() throws {
+        let store = HistoryStore(folder: folder)
+        let first = example.history.runs[1], second = example.history.runs[0]
+        try store.journal(first)
+        let missing = folder.appending(path: "Runs/\(second.id).json")
+        try Data("{".utf8).write(to: missing)
+        var incomplete = false
+        XCTAssertEqual(store.recoverJournaledRuns { incomplete = true }.map(\.id), [first.id])
+        XCTAssertTrue(incomplete)
+        XCTAssertEqual(store.loadHistory().runs.map(\.id), [first.id])
+        XCTAssertEqual(try Data(contentsOf: missing), Data("{".utf8))
+
+        try store.journal(second)
+        let reopened = HistoryStore(folder: folder)
+        XCTAssertEqual(reopened.recoverJournaledRuns { XCTFail("both records are readable") }.map(\.id), [second.id])
+        XCTAssertEqual(reopened.loadHistory().runs.map(\.id), [second.id, first.id])
+    }
+}

@@ -169,9 +169,8 @@ final class SnapshotMarkerView: NSView {
 /// each, for automated QA. Each shot waits, up to a deadline, until its screen is on display and
 /// the app is in the state it shows. Anything else fails the tour instead of being saved.
 ///
-/// Each pass shows the cleanup receipts, then walks the sample Mac. Every receipt and the walk
-/// begin with `start()`, which gives a fresh demo model, then set up their state and call
-/// `shot(_:_:)` with the surface and model state they expect.
+/// Each pass shows cleanup receipts and cache changes, then walks the sample Mac. Each scenario
+/// begins with `start()` for a fresh demo model and calls `shot` with the expected surface and state.
 @MainActor
 struct SnapshotTour {
     let slot: ModelSlot
@@ -189,6 +188,8 @@ struct SnapshotTour {
     static let deadline: Duration = .seconds(30)
     /// The markers RootView puts on its content: exactly one shows at a time.
     static let roots = Set(AppSection.allCases.map(\.rawValue) + ["welcome"])
+    private static let cacheMarkers: Set<String> = ["cache-growth", "cleanup-growth", "owner-growth",
+                                                    "cache-single", "cache-pending", "cache-unmeasured"]
 
     /// What a shot captures.
     enum Surface {
@@ -227,6 +228,7 @@ struct SnapshotTour {
                 let tour = SnapshotTour(slot: slot, folder: folder, window: window, size: size, suffix: suffix, appearance: appearance)
                 if options.checkMissingSheet { try await tour.start(); try await tour.checkMissingSheet() }
                 try await tour.receipts()
+                try await tour.caches()
                 try await tour.start()
                 try await tour.walk()
             }
@@ -279,9 +281,9 @@ struct SnapshotTour {
 
     /// Starts a pass or scenario afresh: no sheet, a new demo model (the sample scan and history,
     /// the usual ticks, nothing picked, selected or opened) and the window at the pass's size.
-    func start(_ scenario: Demo.Scenario? = nil) async throws {
+    func start(_ scenario: Demo.Scenario? = nil, cacheScenario: Demo.CacheScenario? = nil) async throws {
         model.sheet = nil
-        slot.model = AppModel(demo: true, scenario: scenario)
+        slot.model = AppModel(demo: true, scenario: scenario, cacheScenario: cacheScenario)
         window.setContentSize(size)
         _ = try await waitFor(.window("overview"), "start\(suffix)", settle: .milliseconds(300)) { model.sheet == nil && model.section == .overview }
     }
@@ -330,11 +332,65 @@ struct SnapshotTour {
         }
     }
 
+    /// Follow See history and View cache with the same two checkboxes still ticked.
+    /// The other observations belong in History alone.
+    private func caches() async throws {
+        let item = "go/goBuildCache"
+        let cases: [(Demo.CacheScenario, String, String)] = [
+            (.growth, "history-cache-growth", "cache-growth"),
+            (.single, "history-cache-single", "cache-single"),
+            (.pending, "history-cache-pending", "cache-pending"),
+            (.unmeasured, "history-cache-unmeasured", "cache-unmeasured"),
+        ]
+        for (scenario, state, marker) in cases {
+            try await start(cacheScenario: scenario)
+            guard let scan = model.snapshot, let run = model.history.runs.first,
+                  let change = model.cacheChanges.first, change.id == item, change.ownerID == "go" else {
+                throw Failure(description: "\(state)\(suffix): missing Go build cache history")
+            }
+            let single = scenario == .single, growth = scenario == .growth
+            let last: CacheChange.Observation = switch scenario {
+            case .growth, .single: .atScan(date: scan.date, bytes: 2_400_000_000)
+            case .pending: .pending
+            case .unmeasured: .unmeasured(date: scan.date)
+            }
+            let intervals = change.intervals
+            guard intervals.map(\.id) == model.history.runs.reversed().map(\.id),
+                  intervals.map(\.before) == (single ? [2_600_000_000] : [3_000_000_000, 2_600_000_000]),
+                  intervals.map(\.after) == (single ? [100_000_000] : [200_000_000, 100_000_000]),
+                  intervals.map(\.next) == (single ? [last] : [.beforeCleanup(date: run.started, bytes: 2_600_000_000), last]),
+                  (change.advice != nil) == growth,
+                  change.headline == (growth ? "Go · Build cache grew by 2.3 GB since the last cleanup." : nil) else {
+                throw Failure(description: "\(state)\(suffix): unexpected cache observations or advice")
+            }
+            func ready(_ section: AppSection) -> Bool {
+                model.section == section && model.sheet == nil && model.openCacheID == nil && model.openRunID == nil
+                    && model.cacheChanges == [change] && model.picks.isEmpty
+                    && (!growth || model.selected == [item, "go/goModuleCache"])
+            }
+            if growth {
+                model.section = .cleanup
+                try await shot("cleanup-cache-growth", .window("cleanup", also: ["cleanup-growth"])) { ready(.cleanup) }
+            }
+            model.showCacheHistory(item)
+            guard model.openCacheID == item else { throw Failure(description: "\(state)\(suffix): wrong cache requested") }
+            try await shot(state, .window("history", also: [marker])) { ready(.history) }
+            if growth {
+                model.show(owner: change.ownerID, item: change.id)
+                try await shot("owners-cache-growth", .window("owners", also: ["owner-growth"])) {
+                    ready(.owners) && model.selectedOwnerID == "go" && model.selectedItemID == item
+                }
+            }
+        }
+    }
+
     /// Every section, a stopped first scan, then a cleanup from picks through to History.
     private func walk() async throws {
         for section in AppSection.allCases {
             model.section = section
-            try await shot(section.rawValue, .window(section.rawValue))
+            try await shot(section.rawValue, .window(section.rawValue)) {
+                section != .cleanup || model.cacheChanges.isEmpty
+            }
         }
         // What a first scan stopped early looks like: some areas finished, the rest not, and
         // no cleanup yet. Taken before the demo cleanup so the two states don't mix.
@@ -460,32 +516,35 @@ struct SnapshotTour {
         }
         guard host.isVisible, let view = host.contentView else { return fail("missing view") }
         guard view.bounds.size == hostSize else { return fail("the sheet's content is \(view.bounds.size), not \(hostSize)") }
-        let found = Self.markers(in: view)
+        let markers = Self.markers(in: view)
+        let found = Set(markers.map { $0.name })
         let expected: Set<String>, unexpected: Set<String>
         switch surface {
         case .window(let root, let also):
             expected = also.union(root == "cleanup" ? [root, "cleanup-preview-button"] : [root])
-            unexpected = found.intersection(Self.roots).subtracting([root])
+            unexpected = found.intersection(Self.roots.union(Self.cacheMarkers)).subtracting(expected)
         case .sheet(let marker):
             expected = [marker]
             unexpected = found.subtracting(expected)
         }
         guard expected.isSubset(of: found), unexpected.isEmpty else { return fail("showing \(found.sorted()), expected \(expected.sorted())") }
+        // A second suggestion on Go modules would have the same marker name.
+        guard markers.filter({ Self.cacheMarkers.contains($0.name) }).count <= 1 else { return fail("multiple cache observations showing") }
+        // A scroll view can keep an entire offscreen row mounted.
+        for marker in markers where marker.name == "cleanup-preview-button" || Self.cacheMarkers.contains(marker.name) {
+            guard !marker.bounds.isEmpty, marker.visibleRect.contains(marker.bounds) else { return fail("\(marker.name) isn't fully visible") }
+        }
         let match = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
         let drawn: String? = match == .darkAqua ? "dark" : match == .aqua ? "light" : nil
         guard let drawn, appearance == nil || drawn == appearance else { return fail("drawn in \(drawn ?? "an unknown") appearance, not \(appearance ?? "light or dark")") }
         return .success((view, drawn))
     }
 
-    /// The names of the markers on screen in `view`.
-    private static func markers(in view: NSView) -> Set<String> {
-        var found = Set<String>(), views = [view]
+    private static func markers(in view: NSView) -> [SnapshotMarkerView] {
+        var found: [SnapshotMarkerView] = [], views = [view]
         while let v = views.popLast() {
             if let marker = v as? SnapshotMarkerView, marker.window === view.window, !marker.isHiddenOrHasHiddenAncestor {
-                // The model can open the sheet even if a long list pushes Preview out of reach.
-                if marker.name != "cleanup-preview-button" || (!marker.bounds.isEmpty && marker.visibleRect.contains(marker.bounds)) {
-                    found.insert(marker.name)
-                }
+                found.append(marker)
             }
             views += v.subviews
         }

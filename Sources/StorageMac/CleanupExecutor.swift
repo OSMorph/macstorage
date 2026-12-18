@@ -34,13 +34,15 @@ public final class StopSignal: @unchecked Sendable {
 public struct CleanupExecutor: Sendable {
     let tools: any ToolRunning
     let home: String
+    let fullDiskAccess: Bool
     /// Reads free space on the Mac; nil when the read fails.
     let availableCapacity: @Sendable () -> Int64?
 
-    public init(tools: any ToolRunning, home: String = NSHomeDirectory(),
+    public init(tools: any ToolRunning, home: String = NSHomeDirectory(), fullDiskAccess: Bool = false,
                 availableCapacity: @escaping @Sendable () -> Int64? = { SystemProvider.availableCapacity() }) {
         self.tools = tools
         self.home = home
+        self.fullDiskAccess = fullDiskAccess
         self.availableCapacity = availableCapacity
     }
 
@@ -165,12 +167,17 @@ public struct CleanupExecutor: Sendable {
     /// the user didn't review.
     private func clearFolder(_ step: CleanupStep, _ command: Command, root: String) async -> RunRecord.StepResult {
         func skip(_ why: String) -> RunRecord.StepResult { .init(step: step, outcome: .skipped(reason: why)) }
-        guard await currentRoot(step.item) == root else { return skip("The tool now points at a different folder than the one you reviewed.") }
-        guard case .folder(let scanned)? = step.item.scopeGuard, let now = FileSizes.directoryIdentity(root), now.isSameObject(as: scanned) else {
+        guard step.item.targetsComplete else { return skip("The list you reviewed was incomplete.") }
+        guard let reported = await currentRoot(step.item), reported.utf8.elementsEqual(root.utf8) else {
+            return skip("The tool now points at a different folder than the one you reviewed.")
+        }
+        let options = ScanContext(tools: tools, home: home, fullDiskAccess: fullDiskAccess).walk()
+        guard let folder = CacheFolder(root, options) else { return skip("The folder couldn't be checked again.") }
+        guard case .folder(let scanned)? = step.item.scopeGuard, folder.identity.isSameObject(as: scanned),
+              step.item.resolvedPath == nil || step.item.resolvedPath == folder.resolved else {
             return skip("The folder was replaced since the scan.")
         }
-        let real = FileSizes.realPath(root) ?? root
-        let (current, before) = await offload { FileSizes.manifest(real) }
+        let (current, before) = await offload { FileSizes.manifest(folder.resolved, options) }
         guard before.isComplete else { return skip("The folder couldn't be listed completely again.") }
         // A new name, or a name now holding a different object, wasn't reviewed. An approved
         // file the tool rewrote in place (an index, a trim stamp) is still the one reviewed.
@@ -182,13 +189,11 @@ public struct CleanupExecutor: Sendable {
         guard unreviewed == 0 else {
             return skip("\(plural(unreviewed, "file")) appeared in the folder or were replaced after you reviewed it.")
         }
+        guard folder.unchanged else { return skip("The folder changed while it was being checked.") }
         var result = await execute(step, [command.arguments], tool: command.tool)
-        let after = await offload { () -> Int64? in
-            guard FileSizes.identity(real) != nil else { return 0 }   // the tool removed the folder itself
-            let size = FileSizes.measure(real)
-            return size.isComplete ? size.privateBytes : nil
-        }
-        result.outcome = Self.withMeasured(result.outcome, after.map { max(0, before.privateBytes - $0) })
+        guard result.outcome.isDone, let after = await offload({ folder.sizeAfterClearing(options) }) else { return result }
+        result.outcome = .done(measured: max(0, before.privateBytes - after.privateBytes))
+        result.cacheSizes = CacheSizes(before: before.allocated, after: after.allocated, resolvedRoot: folder.resolved)
         return result
     }
 
@@ -407,17 +412,9 @@ public struct CleanupExecutor: Sendable {
 
     /// Asks the tool where its cache is now, to confirm a clear-folder step still targets the reviewed folder.
     private func currentRoot(_ item: Item) async -> String? {
-        let query: (String, [String])? = switch item.kind {
-        case .goModuleCache: ("go", ["env", "GOMODCACHE"])
-        case .goBuildCache: ("go", ["env", "GOCACHE"])
-        case .npmCache: ("npm", ["config", "get", "cache"])   // `npm cache clean` empties its _cacache folder
-        case .uvCache: ("uv", ["cache", "dir"])
-        case .pipCache: ("pip3", ["cache", "dir"])
-        default: nil
-        }
-        guard let query, let out = try? await tools.run(query.0, query.1), out.succeeded,
-              let reported = out.stdout.split(separator: "\n").first.map({ $0.trimmingCharacters(in: .whitespaces) }) else { return nil }
-        return reported + (LanguageCachesProvider.clearedSubfolder[item.kind].map { "/" + $0 } ?? "")
+        guard let (tool, args) = LanguageCachesProvider.cacheQuery(item.kind),
+              let out = try? await tools.run(tool, args), out.succeeded else { return nil }
+        return LanguageCachesProvider.reportedRoot(item.kind, out.stdout)
     }
 }
 

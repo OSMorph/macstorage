@@ -52,6 +52,94 @@ public struct WalkOptions: Sendable {
         self.limit = limit
         self.stop = stop
     }
+
+    // Match exclusions however the path is spelled (/var/… is /private/var/… on disk).
+    fileprivate var excludedLocations: Set<String> { excluding.union(excluding.compactMap(FileSizes.realPath)) }
+}
+
+/// The tool's spelling is part of the approval. Walk only the directory it actually
+/// names, and discard a reading if the folder or its parent changed during the walk.
+struct CacheFolder: Sendable {
+    let reported: String
+    let resolved: String
+    let identity: FileIdentity
+    private let parentPath: String
+    private let parent: FileIdentity
+    private let excluded: Set<String>
+
+    static func validPath(_ path: String) -> Bool {
+        // The shell decodes invalid UTF-8 as U+FFFD. A repaired name isn't an approval.
+        path.hasPrefix("/") && path.utf8.count < Int(PATH_MAX) && !path.allSatisfy { $0 == "/" }
+            && path.rangeOfCharacter(from: .newlines.union(CharacterSet(charactersIn: "\0\u{fffd}"))) == nil
+    }
+
+    /// A link inside an excluded directory can lead back out. Check each component
+    /// before entering it, expanding links before interpreting any following "..".
+    private static func resolve(_ path: String, excluding excluded: Set<String>) -> String? {
+        guard !excluded.isEmpty else { return FileSizes.realPath(path) }
+        var remaining = Array(path.components(separatedBy: "/").reversed())
+        var directory: [String] = []
+        var links = 0
+        while let part = remaining.popLast() {
+            if part.isEmpty || part == "." { continue }
+            if part == ".." { _ = directory.popLast(); continue }
+            let next = "/" + (directory + [part]).joined(separator: "/")
+            var st = stat()
+            guard !excluded.contains(next.lowercased()), lstat(next, &st) == 0 else { return nil }
+            if st.st_mode & S_IFMT == S_IFLNK {
+                links += 1
+                guard links <= 40, let target = try? FileManager.default.destinationOfSymbolicLink(atPath: next),
+                      !target.unicodeScalars.contains("\u{fffd}") else { return nil }
+                if target.unicodeScalars.first == "/" { directory.removeAll() }
+                remaining.append(contentsOf: target.components(separatedBy: "/").reversed())
+            } else {
+                directory.append(part)
+            }
+        }
+        guard let real = FileSizes.realPath(path) else { return nil }
+        let folded = real.lowercased()
+        guard !excluded.contains(where: { FolderAttribution.isInside(folded, $0) }) else { return nil }
+        return real
+    }
+
+    init?(_ reported: String, _ options: WalkOptions) {
+        guard Self.validPath(reported), !options.excluding.contains(where: { FolderAttribution.isInside(reported, $0) }) else { return nil }
+        excluded = Set(options.excludedLocations.map { $0.lowercased() })
+        guard let resolved = Self.resolve(reported, excluding: excluded), resolved != "/",
+              FileSizes.isDirectory(resolved), access(resolved, R_OK | X_OK) == 0,
+              let identity = FileSizes.identity(resolved) else { return nil }
+        let parentPath = (resolved as NSString).deletingLastPathComponent
+        guard let parent = FileSizes.identity(parentPath) else { return nil }
+        self.reported = reported
+        self.resolved = resolved
+        self.identity = identity
+        self.parentPath = parentPath
+        self.parent = parent
+    }
+
+    var unchanged: Bool {
+        Self.resolve(reported, excluding: excluded) == resolved && FileSizes.identity(resolved)?.isSameObject(as: identity) == true
+            && FileSizes.identity(parentPath)?.isSameObject(as: parent) == true && access(resolved, R_OK | X_OK) == 0
+    }
+
+    /// Called only after success. A failed lookup can mean permission loss, a missing
+    /// ancestor or a dangling link. Only a missing leaf at the original location is zero.
+    func sizeAfterClearing(_ options: WalkOptions) -> FolderSize? {
+        guard unchanged else {
+            let path = reported as NSString
+            var st = stat()
+            guard path.lastPathComponent == (resolved as NSString).lastPathComponent,
+                  Self.resolve(path.deletingLastPathComponent, excluding: excluded) == parentPath,
+                  lstat(reported, &st) == -1, errno == ENOENT,
+                  lstat(resolved, &st) == -1, errno == ENOENT,
+                  access(parentPath, R_OK | X_OK) == 0,
+                  FileSizes.identity(parentPath)?.isSameObject(as: parent) == true else { return nil }
+            return FolderSize()
+        }
+        let size = FileSizes.measure(resolved, options)
+        guard size.isComplete, size.skippedSubtrees == 0, unchanged else { return nil }
+        return size
+    }
 }
 
 public enum FileSizes {
@@ -168,8 +256,7 @@ public enum FileSizes {
     /// with hard links counted once.
     private static func walk(_ path: String, _ options: WalkOptions, into size: inout FolderSize, entry: (String, stat) -> Void) {
         let deadline = ContinuousClock.now + options.limit
-        // Match exclusions however the path is spelled (/var/… is /private/var/… on disk).
-        let excluded = Set(options.excluding.flatMap { [$0, realPath($0)].compactMap { $0 } })
+        let excluded = options.excludedLocations
         var seenInodes = Set<UInt64>()
         var st = stat()
         guard !excluded.contains(path), lstat(path, &st) == 0 else { size.unreadable += 1; return }

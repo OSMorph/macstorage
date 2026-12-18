@@ -35,7 +35,7 @@ To update, quit the preview and double-click the script again. Each build can ta
 
 ## Status
 
-Early (0.x). The latest release is 0.1.2. It scans on request, recommends, cleans up after a preview, and keeps a history of scans and cleanups with charts and a forecast. Work on 0.2.0 is in progress. Results and receipts will show the Mac's free space before and after cleanup separately from what each step removed. Checks on a managed Mac, and whether Full Disk Access survives an update, are still open. See [docs/PLAN.md](docs/PLAN.md) for the design, what's verified and what's planned. The `spikes/m0-probe/` folder holds the throwaway probe that checked what's possible on a real Mac. Its releases are tagged `probe-v*`.
+Early (0.x). Version 0.1.2 scans on request, recommends, cleans up after a preview, and keeps a history of scans and cleanups with charts and a forecast. Two changes are in progress. For 0.2.0, Results and receipts will show the Mac's free space before and after cleanup separately from what each step removed. A later update will flag caches that grew back after two cleanups. You decide whether to untick them. Checks on a managed Mac, and whether Full Disk Access survives an update, are still open. See [docs/PLAN.md](docs/PLAN.md) for the design, what's verified and what's planned. The `spikes/m0-probe/` folder holds the throwaway probe that checked what's possible on a real Mac. Its releases are tagged `probe-v*`.
 
 ## A personal project
 

@@ -921,12 +921,13 @@ final class CleanupSafetyTests: XCTestCase {
         return folder
     }
 
-    func goTools(_ folder: URL, clearing: Bool = false) -> FakeTools {
+    func goTools(_ folder: URL, clearing: Bool = false, onClear: @escaping () throws -> Void = {}) -> FakeTools {
         FakeTools([
             { $0 == "go env GOCACHE" ? ToolOutput(status: 0, stdout: folder.path + "\n") : nil },
             { line in
                 guard line == "go clean -cache" else { return nil }
                 if clearing { try? FileManager.default.removeItem(at: folder) }
+                try onClear()
                 return ToolOutput(status: 0, stdout: "")
             },
         ])
@@ -950,6 +951,7 @@ final class CleanupSafetyTests: XCTestCase {
             let run = await executor(tools).run(plan([try cacheStep(folder)]), stop: StopSignal())
             XCTAssertEqual(run.steps[0].outcome, c.outcome)
             XCTAssertEqual(run.steps[0].executed, c.executed)
+            XCTAssertNil(run.steps[0].cacheSizes)
             XCTAssertEqual(run.summary.columns.map(\.amount), ["Failed · effect unknown"])
             XCTAssertEqual(CleanupState(runs: [run], after: .distantPast), CleanupState())
         }
@@ -1033,6 +1035,334 @@ final class CleanupSafetyTests: XCTestCase {
         let result = await executor(goTools(folder, clearing: true)).perform(s, previewTime: .now)
         guard case .done(let measured?) = result.outcome else { return XCTFail("\(result.outcome)") }
         XCTAssertGreaterThan(measured, 0)
+        XCTAssertNil(result.step.item.resolvedPath, "running a legacy preview doesn't rewrite its scan")
+    }
+
+    func testCacheAnswersKeepTrailingWhitespaceAndAllowOneLineEnding() async throws {
+        let folder = try cacheFolder(), approved = try cacheStep(folder)
+        // The alias even names the same object. It still isn't the approved spelling.
+        let alias = folder.path + " "
+        try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: folder.path)
+        for ending in ["", "\n", "\r\n"] {
+            let tools = FakeTools([{ $0 == "go env GOCACHE" ? ToolOutput(status: 0, stdout: alias + ending) : nil }])
+            let scan = await LanguageCachesProvider().scan(ScanContext(tools: tools, home: home.path, fullDiskAccess: false))
+            let item = try XCTUnwrap(scan.owners.first?.items.first)
+            XCTAssertEqual(item.path, alias)
+            XCTAssertEqual(item.targets, approved.approvedTargets)
+            let result = await executor(tools).perform(approved, previewTime: .now)
+            guard case .skipped = result.outcome else { return XCTFail("\(result.outcome)") }
+            XCTAssertFalse(tools.calls.contains("go clean -cache"))
+            let exact = CleanupStep(item: item, ownerName: "Go", approvedTargets: item.targets, expectedBytes: 0, destination: .mac)
+            let verified = await executor(tools).perform(exact, previewTime: .now)
+            XCTAssertTrue(verified.outcome.isDone)
+        }
+        XCTAssertEqual(LanguageCachesProvider.reportedRoot(.pipCache, "/cache\t\n"), "/cache\t")
+    }
+
+    func testAmbiguousCacheAnswersAreRejectedAtScanAndRecheck() async throws {
+        let folder = try cacheFolder(), approved = try cacheStep(folder), path = folder.path
+        XCTAssertNil(LanguageCachesProvider.reportedRoot(.goBuildCache, "/\n"))
+        for answer in ["", "relative", " " + path, "\n" + path, path + "\n\n", path + "\n/other\n",
+                       path + "\r\nwarning", path + "\r", path + "\0more", path + "\u{fffd}"] {
+            let tools = FakeTools([{ $0 == "go env GOCACHE" ? ToolOutput(status: 0, stdout: answer) : nil }])
+            let scan = await LanguageCachesProvider().scan(ScanContext(tools: tools, home: home.path, fullDiskAccess: false))
+            XCTAssertTrue(scan.owners.isEmpty)
+            let result = await executor(tools).perform(approved, previewTime: .now)
+            guard case .skipped = result.outcome else { return XCTFail("\(result.outcome)") }
+            XCTAssertNil(result.cacheSizes)
+            XCTAssertFalse(tools.calls.contains("go clean -cache"))
+        }
+    }
+
+    func testSharedCacheFoldersAreExcludedFromTotalsAndCleanupWithoutChangingOtherCaches() async throws {
+        let fm = FileManager.default, shared = try cacheFolder(), alias = home.appending(path: "alias")
+        try Data(repeating: 7, count: 16_384).write(to: shared.appending(path: "a"))
+        try fm.createSymbolicLink(at: alias, withDestinationURL: shared)
+        let uv = home.appending(path: "uv")
+        try fm.createDirectory(at: uv, withIntermediateDirectories: false)
+        try Data(repeating: 3, count: 16_384).write(to: uv.appending(path: "wheel"))
+        let size = FileSizes.measure(uv.path)
+        for (query, second) in [("go env GOMODCACHE", shared.path), ("go env GOMODCACHE", alias.path), ("pnpm store path", alias.path)] {
+            let roots = ["go env GOCACHE": shared.path, query: second, "uv cache dir": uv.path]
+            let tools = FakeTools([{ roots[$0].map { ToolOutput(status: 0, stdout: $0) } }])
+            let scan = await LanguageCachesProvider().scan(ScanContext(tools: tools, home: home.path, fullDiskAccess: false))
+            XCTAssertEqual(scan.owners.map(\.onDisk), [size.allocated])
+            XCTAssertTrue(scan.coverage.contains { $0.status == .skipped && $0.detail.contains("same folder") })
+            let disk = DiskUsage(total: 100, free: 50, purgeable: 0, dataVolumeUsed: nil)
+            let snapshot = Snapshot(date: Demo.scanDate, scanDuration: 0, disk: disk, owners: scan.owners, coverage: scan.coverage)
+            let plan = CleanupPlan(snapshot: snapshot, selected: ["go/goBuildCache", "go/goModuleCache", "python/uvCache"], picks: [:])
+            XCTAssertEqual(plan.steps.map(\.id), ["python/uvCache"])
+            XCTAssertEqual(plan.steps.map(\.expectedBytes), [size.privateBytes])
+            XCTAssertEqual(plan.steps.first?.approvedTargets.map(\.id), [try XCTUnwrap(FileSizes.realPath(uv.path)) + "/wheel"])
+            XCTAssertEqual(tools.calls.count, 6)
+        }
+    }
+
+    func testOnlyTheFiveClearableCachesResolveAndNpmMeasuresOnlyCacache() async throws {
+        let fm = FileManager.default, real = try cacheFolder(), link = home.appending(path: "alias ")
+        try fm.createSymbolicLink(at: link, withDestinationURL: real)
+        try fm.createSymbolicLink(at: home.appending(path: "alias"), withDestinationURL: real)
+        let cache = real.appending(path: "_cacache")
+        try fm.createDirectory(at: cache, withIntermediateDirectories: false)
+        try Data(repeating: 5, count: 16_384).write(to: cache.appending(path: "index"))
+        let queries = ["go env GOMODCACHE", "go env GOCACHE", "npm config get cache", "uv cache dir", "pip3 cache dir", "pnpm store path"]
+        var roots = ["npm config get cache": link.path]
+        for query in queries where roots[query] == nil {
+            let dir = home.appending(path: query), alias = home.appending(path: query + "-link")
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+            try fm.createSymbolicLink(at: alias, withDestinationURL: dir)
+            roots[query] = alias.path
+        }
+        let tools = FakeTools([{ line in
+            if let root = roots[line] { return ToolOutput(status: 0, stdout: root + "\r\n") }
+            if line == "npm cache clean --force" { try fm.removeItem(at: cache) }
+            return nil
+        }])
+        let ctx = ScanContext(tools: tools, home: home.path, fullDiskAccess: false)
+        let items = await LanguageCachesProvider().scan(ctx).owners.flatMap(\.items)
+        XCTAssertEqual(Set(items.compactMap { $0.resolvedPath == nil ? nil : $0.kind }),
+                       [.goModuleCache, .goBuildCache, .npmCache, .uvCache, .pipCache])
+        for item in items where item.kind != .pnpmStore {
+            let reported = try XCTUnwrap(item.path)
+            XCTAssertNotEqual(item.resolvedPath, reported)
+            XCTAssertEqual(item.resolvedPath, FileSizes.realPath(reported))
+        }
+        XCTAssertNil(try XCTUnwrap(items.first { $0.kind == .pnpmStore }).resolvedPath)
+        let npm = try XCTUnwrap(items.first { $0.kind == .npmCache })
+        let fresh = try await XCTUnwrapAsync(await LanguageCachesProvider.refreshed(npm, ctx))
+        let resolved = try XCTUnwrap(FileSizes.realPath(cache.path))
+        for item in [npm, fresh] {
+            XCTAssertEqual(item.path, link.appending(path: "_cacache").path)
+            XCTAssertEqual(item.resolvedPath, resolved)
+            XCTAssertEqual(item.targets.map(\.id), [resolved + "/index"])
+        }
+        XCTAssertEqual(tools.calls.sorted(), queries.sorted(), "refresh does not query the tool")
+        var widened = npm
+        widened.action = .clearFolder(Command("npm", ["cache", "clean", "--force"]), root: link.path, .mac)
+        let refused = await LanguageCachesProvider.refreshed(widened, ctx)
+        XCTAssertNil(refused)
+        let step = CleanupStep(item: fresh, ownerName: "Node.js", approvedTargets: fresh.targets, expectedBytes: 0, destination: .mac)
+        let changed = FakeTools([{ _ in ToolOutput(status: 0, stdout: String(link.path.dropLast()) + "\n") }])
+        let skipped = await executor(changed).perform(step, previewTime: .now)
+        guard case .skipped = skipped.outcome else { return XCTFail("\(skipped.outcome)") }
+        XCTAssertEqual(changed.calls, ["npm config get cache"])
+        let result = await executor(tools).perform(step, previewTime: .now)
+        XCTAssertEqual(result.cacheSizes, CacheSizes(before: try XCTUnwrap(npm.onDisk.bytes), after: 0, resolvedRoot: resolved))
+        XCTAssertEqual(Array(tools.calls.dropFirst(queries.count)), ["npm config get cache", "npm cache clean --force"])
+        XCTAssertTrue(fm.fileExists(atPath: real.appending(path: "a").path))
+    }
+
+    func testCacheSizesUsePreflightAllocationAndResidueWhileReductionUsesPrivateBytes() async throws {
+        let folder = try cacheFolder(), original = folder.appending(path: "original"), clone = folder.appending(path: "clone")
+        try Data(repeating: 8, count: 4 << 20).write(to: original)
+        XCTAssertEqual(clonefile(original.path, clone.path, 0), 0)
+        let step = try cacheStep(folder)
+        let before = FileSizes.measure(folder.path)
+        XCTAssertGreaterThan(before.allocated, before.privateBytes)
+        let tools = goTools(folder) {
+            try FileManager.default.removeItem(at: original)
+            try FileManager.default.removeItem(at: clone)
+        }
+        let result = await executor(tools).perform(step, previewTime: .now)
+        let residue = FileSizes.measure(folder.path)
+        XCTAssertGreaterThan(residue.allocated, 0)
+        XCTAssertEqual(result.cacheSizes, CacheSizes(before: before.allocated, after: residue.allocated,
+                                                     resolvedRoot: try XCTUnwrap(FileSizes.realPath(folder.path))))
+        XCTAssertEqual(result.outcome, .done(measured: max(0, before.privateBytes - residue.privateBytes)))
+    }
+
+    func testReportedAndResolvedProtectedCachesAreExcludedFromScanRefreshAndRecheck() async throws {
+        let fm = FileManager.default, allowed = try cacheFolder(), protected = home.appending(path: "Documents/cache")
+        try fm.createDirectory(at: protected, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: home.appending(path: "Documents/link"), withDestinationURL: allowed)
+        try fm.createSymbolicLink(at: home.appending(path: "link"), withDestinationURL: protected)
+        try fm.createSymbolicLink(atPath: home.path + "/alias", withDestinationPath: "Documents")
+        try fm.createSymbolicLink(atPath: home.path + "/indirect", withDestinationPath: "Documents/link")
+        var spellings = ["Documents/link", "link", "./Documents/link", "/Documents//link", "alias/link", "indirect", "Documents/../go-build"]
+        if fm.fileExists(atPath: home.path + "/documents/link") { spellings.append("documents/link") }
+        for spelling in spellings {
+            let path = home.path + "/" + spelling
+            let tools = FakeTools([{ $0 == "go env GOCACHE" ? ToolOutput(status: 0, stdout: path) : nil }])
+            let permitted = ScanContext(tools: tools, home: home.path, fullDiskAccess: true)
+            let full = await LanguageCachesProvider().scan(permitted)
+            let item = try XCTUnwrap(full.owners.first?.items.first, spelling)
+            XCTAssertEqual(item.path, path)
+            let step = CleanupStep(item: item, ownerName: "Go", approvedTargets: item.targets, expectedBytes: 0, destination: .mac)
+            let ctx = ScanContext(tools: tools, home: home.path, fullDiskAccess: false)
+            let scan = await LanguageCachesProvider().scan(ctx)
+            XCTAssertTrue(scan.owners.isEmpty, spelling)
+            let denied = await LanguageCachesProvider.refreshed(step.item, ctx)
+            XCTAssertNil(denied, spelling)
+            let result = await executor(tools).perform(step, previewTime: .now)
+            guard case .skipped = result.outcome else { return XCTFail("\(spelling) \(result.outcome)") }
+            XCTAssertFalse(tools.calls.contains("go clean -cache"))
+            let fresh = try await XCTUnwrapAsync(await LanguageCachesProvider.refreshed(step.item, permitted))
+            XCTAssertEqual(fresh.resolvedPath, FileSizes.realPath(path))
+            let authorized = CleanupExecutor(tools: tools, home: home.path, fullDiskAccess: true, availableCapacity: { nil })
+            let allowedResult = await authorized.perform(step, previewTime: .now)
+            XCTAssertTrue(allowedResult.outcome.isDone, spelling)
+
+            let pnpm = FakeTools([{ $0 == "pnpm store path" ? ToolOutput(status: 0, stdout: path + "\n") : nil }])
+            for access in [false, true] {
+                let store = await LanguageCachesProvider().scan(ScanContext(tools: pnpm, home: home.path, fullDiskAccess: access))
+                XCTAssertEqual(store.owners.flatMap(\.items).map(\.kind), access ? [.pnpmStore] : [], spelling)
+            }
+        }
+    }
+
+    func testParentAfterALinkUsesTheRealDirectory() async throws {
+        let fm = FileManager.default, child = home.appending(path: "branch/child")
+        let cache = home.appending(path: "branch/Documents/cache")
+        try fm.createDirectory(at: child, withIntermediateDirectories: true)
+        try fm.createDirectory(at: cache, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: home.appending(path: "alias"), withDestinationURL: child)
+        let path = home.path + "/alias/../Documents/cache"
+        let tools = FakeTools([{ $0 == "go env GOCACHE" ? ToolOutput(status: 0, stdout: path) : nil }])
+        let scan = await LanguageCachesProvider().scan(ScanContext(tools: tools, home: home.path, fullDiskAccess: false))
+        let item = try XCTUnwrap(scan.owners.first?.items.first)
+        XCTAssertEqual(item.path, path)
+        XCTAssertEqual(item.resolvedPath, FileSizes.realPath(cache.path))
+    }
+
+    func testRedirectThroughDocumentsInvalidatesThePostWalkEvenWithTheSameDestination() async throws {
+        let fm = FileManager.default, folder = try cacheFolder(), alias = home.appending(path: "alias")
+        let documents = home.appending(path: "Documents"), link = documents.appending(path: "link")
+        try fm.createDirectory(at: documents, withIntermediateDirectories: false)
+        try fm.createSymbolicLink(at: link, withDestinationURL: folder)
+        try fm.createSymbolicLink(at: alias, withDestinationURL: folder)
+        try await checkUnmeasuredClear(alias) {
+            try fm.removeItem(at: alias)
+            try fm.createSymbolicLink(at: alias, withDestinationURL: link)
+        }
+    }
+
+    func testASkippedSubtreeBlocksPreflightAndInvalidatesThePostWalk() async throws {
+        let folder = home.appending(path: "Library"), mail = folder.appending(path: "Mail")
+        try FileManager.default.createDirectory(at: mail, withIntermediateDirectories: true)
+        let tools = goTools(folder), approved = try cacheStep(folder)
+        let ctx = ScanContext(tools: tools, home: home.path, fullDiskAccess: false)
+        let scan = await LanguageCachesProvider().scan(ctx)
+        let item = try XCTUnwrap(scan.owners.first?.items.first)
+        XCTAssertFalse(item.targetsComplete)
+        XCTAssertFalse(item.isAutomaticCleanup)
+        let refreshed = await LanguageCachesProvider.refreshed(approved.item, ctx)
+        XCTAssertNil(refreshed)
+        let result = await executor(tools).perform(approved, previewTime: .now)
+        guard case .skipped = result.outcome else { return XCTFail("\(result.outcome)") }
+        XCTAssertFalse(tools.calls.contains("go clean -cache"))
+        try FileManager.default.removeItem(at: mail)
+        try await checkUnmeasuredClear(folder) { try FileManager.default.createDirectory(at: mail, withIntermediateDirectories: false) }
+    }
+
+    private func checkUnmeasuredClear(_ folder: URL, line: UInt = #line, change: @escaping () throws -> Void) async throws {
+        var step = try cacheStep(folder)
+        step.item.resolvedPath = try XCTUnwrap(FileSizes.realPath(folder.path))
+        let tools = goTools(folder, onClear: change)
+        let result = await executor(tools).perform(step, previewTime: .now)
+        XCTAssertEqual(tools.calls, ["go env GOCACHE", "go clean -cache"], line: line)
+        XCTAssertEqual(result.outcome, .done(measured: nil), line: line)
+        XCTAssertNil(result.cacheSizes, line: line)
+    }
+
+    func testDeniedRootOrParentIsNotAnEmptyCache() async throws {
+        let fm = FileManager.default, folder = try cacheFolder()
+        let tools = goTools(folder), step = try cacheStep(folder)
+        for path in [folder.path, home.path] {
+            defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path) }
+            try await checkUnmeasuredClear(folder) { try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: path) }
+            let denied = await executor(tools).perform(step, previewTime: .now)
+            guard case .skipped = denied.outcome else { return XCTFail("\(denied.outcome)") }
+        }
+        XCTAssertFalse(tools.calls.contains("go clean -cache"))
+    }
+
+    func testMissingOrReplacedParentCannotConfirmAnAbsentCache() async throws {
+        let fm = FileManager.default
+        for replace in [false, true] {
+            let parent = home.appending(path: "parent"), folder = parent.appending(path: "cache")
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            try await checkUnmeasuredClear(folder) {
+                try fm.moveItem(at: parent, to: parent.appendingPathExtension("old-\(replace)"))
+                if replace { try fm.createDirectory(at: parent, withIntermediateDirectories: false) }
+            }
+        }
+    }
+
+    func testARedirectedParentCantConfirmZeroEvenIfBothLeavesAreGone() async throws {
+        let fm = FileManager.default, parent = home.appending(path: "parent"), other = home.appending(path: "other")
+        let alias = home.appending(path: "alias"), folder = parent.appending(path: "cache")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try fm.createDirectory(at: other, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: alias, withDestinationURL: parent)
+        try await checkUnmeasuredClear(alias.appending(path: "cache")) {
+            try fm.removeItem(at: folder)
+            try fm.removeItem(at: alias)
+            try fm.createSymbolicLink(at: alias, withDestinationURL: other)
+        }
+    }
+
+    func testReplacementOrRedirectionDuringClearInvalidatesBothReadings() async throws {
+        let fm = FileManager.default, folder = try cacheFolder(), old = home.appending(path: "old")
+        try await checkUnmeasuredClear(folder) {
+            try fm.moveItem(at: folder, to: old)
+            try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        }
+        let link = home.appending(path: "link")
+        try fm.createSymbolicLink(at: link, withDestinationURL: old)
+        try await checkUnmeasuredClear(link) {
+            try fm.removeItem(at: link)
+            try fm.createSymbolicLink(at: link, withDestinationURL: folder)
+        }
+        try await checkUnmeasuredClear(link) { try fm.removeItem(at: folder) }  // dangling link
+    }
+
+    func testAChangedResolutionSkipsEvenWhenTheFolderIdentityIsUnchanged() async throws {
+        let fm = FileManager.default, folder = try cacheFolder(), moved = home.appending(path: "elsewhere")
+        try fm.removeItem(at: folder.appending(path: "a"))  // no target names to expose the change
+        var step = try cacheStep(folder)
+        step.item.resolvedPath = try XCTUnwrap(FileSizes.realPath(folder.path))
+        try fm.moveItem(at: folder, to: moved)
+        try fm.createSymbolicLink(at: folder, withDestinationURL: moved)
+        let tools = goTools(folder)
+        let result = await executor(tools).perform(step, previewTime: .now)
+        guard case .skipped = result.outcome else { return XCTFail("\(result.outcome)") }
+        XCTAssertEqual(tools.calls, ["go env GOCACHE"])
+    }
+
+    func testVerifiedZeroAndResolvedPathSurviveJournalRecoveryCompactionAndReload() async throws {
+        let folder = try cacheFolder(), records = home.appending(path: "records")
+        for i in 0..<200 { try Data([1]).write(to: folder.appending(path: "entry-\(i)")) }
+        let tools = goTools(folder, clearing: true), store = HistoryStore(folder: records)
+        let scan = await LanguageCachesProvider().scan(ScanContext(tools: tools, home: home.path, fullDiskAccess: false))
+        let disk = DiskUsage(total: 100, free: 50, purgeable: 0, dataVolumeUsed: nil)
+        try store.save(Snapshot(date: Demo.scanDate, scanDuration: 0, disk: disk, owners: scan.owners, coverage: scan.coverage))
+        let snapshot = try XCTUnwrap(store.loadSnapshot())
+        let resolved = try XCTUnwrap(FileSizes.realPath(folder.path))
+        let item = try XCTUnwrap(snapshot.owner("go")?.items.first)
+        XCTAssertEqual(item.resolvedPath, resolved)
+        let sizes = CacheSizes(before: try XCTUnwrap(item.onDisk.bytes), after: 0, resolvedRoot: resolved)
+        XCTAssertGreaterThan(sizes.before, 0)
+        var plan = CleanupPlan(snapshot: snapshot, selected: [item.id], picks: [:])
+        plan.steps.append(commandStep("next"))
+        let run = await executor(tools).run(plan, stop: StopSignal(), journal: { (try? store.journal($0)) != nil })
+        XCTAssertEqual(run.steps.first?.cacheSizes, sizes)
+
+        // Simulate quitting during the second step, before saving the final run.
+        let reopened = HistoryStore(folder: records)
+        let full = try XCTUnwrap(reopened.recoverJournaledRuns().first)
+        XCTAssertEqual(full.steps.first?.step.approvedTargets.count, 201)
+        XCTAssertEqual(full.steps.first?.cacheSizes, sizes)
+        XCTAssertEqual(full.steps.last?.outcome, .failed(error: CleanupExecutor.interrupted))
+        XCTAssertNil(full.steps.last?.cacheSizes)
+        let compact = try XCTUnwrap(reopened.loadHistory().runs.first)
+        XCTAssertEqual(compact.steps.first?.step.approvedTargets.count, 200)
+        XCTAssertEqual(compact.steps.first?.step.item.resolvedPath, resolved)
+        XCTAssertEqual(compact.steps.first?.cacheSizes, sizes)
+        XCTAssertNil(compact.steps.last?.cacheSizes)
+        XCTAssertTrue(reopened.recoverJournaledRuns().isEmpty)
+        try reopened.save(run)
+        XCTAssertEqual(store.fullRun(run.id)?.steps.first?.cacheSizes, sizes)
+        XCTAssertEqual(store.loadHistory().runs.first?.steps.first?.cacheSizes, sizes)
     }
 
     func testASymlinkAddedAfterThePreviewSkipsTheClear() async throws {

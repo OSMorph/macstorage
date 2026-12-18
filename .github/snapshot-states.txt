@@ -33,3 +33,11 @@ results-trash-confirm
 results-after-trash
 history-receipt-open
 history-receipt-partial
+
+# R2 cache changes
+history-cache-growth
+cleanup-cache-growth
+owners-cache-growth
+history-cache-single
+history-cache-pending
+history-cache-unmeasured

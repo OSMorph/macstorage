@@ -11,11 +11,12 @@ public struct Fact: Sendable {
     /// Defaults to `onDisk` for cleanable kinds.
     public var reclaimable: Measure?
     public var targets: [Target]
-    /// What the action acts on, as resolved during the scan: the folder a clear-folder
-    /// command clears, or the Docker context a docker command talks to.
+    /// The folder the tool reported, or the Docker context a command talks to.
     public var root: String?
     /// The folder the item lives in (defaults to `root`).
     public var path: String?
+    /// The resolved cache folder, never a fallback to the reported spelling.
+    public var resolvedPath: String?
     /// Numbers the explanation quotes ("23 of 44 images").
     public var counts: [String: Int]
     /// False when the target list is known to be incomplete.
@@ -27,7 +28,7 @@ public struct Fact: Sendable {
 
     public init(_ kind: ItemKind, key: String = "", name: String? = nil, onDisk: Measure,
                 sharedBytes: Int64? = nil, reclaimable: Measure? = nil, targets: [Target] = [],
-                root: String? = nil, path: String? = nil, counts: [String: Int] = [:]) {
+                root: String? = nil, path: String? = nil, resolvedPath: String? = nil, counts: [String: Int] = [:]) {
         self.kind = kind
         self.key = key
         self.name = name
@@ -37,6 +38,7 @@ public struct Fact: Sendable {
         self.targets = targets
         self.root = root
         self.path = path ?? root
+        self.resolvedPath = resolvedPath
         self.counts = counts
     }
 
@@ -80,7 +82,28 @@ public enum Rules {
                     reclaimableIsUpperBound: [.pnpmStore, .dockerUnusedImages, .podmanUnusedImages].contains(f.kind), tier: r.tier,
                     explanation: r.why, basis: f.targetsComplete ? r.basis : (r.basis.map { $0 + " " } ?? "") + "The list is incomplete (the scan stopped early or some folders couldn't be read).",
                     action: action, targets: f.targets, targetUnit: r.unit, targetsComplete: f.targetsComplete,
-                    path: f.path, appBundleID: f.appBundleID, scopeGuard: f.scopeGuard)
+                    path: f.path, resolvedPath: f.resolvedPath, appBundleID: f.appBundleID, scopeGuard: f.scopeGuard)
+    }
+
+    /// Only these tool-managed folders have comparable cleanup and scan readings.
+    static func cacheAdvice(for kind: ItemKind) -> String? {
+        switch kind {
+        case .goBuildCache: "If you’re still building, leave this cache out of cleanup to avoid compiling again."
+        case .goModuleCache, .npmCache, .uvCache, .pipCache: "Keep this cache if you’ll need these packages again."
+        default: nil
+        }
+    }
+
+    static func cacheRoot(_ item: Item) -> String? {
+        guard case .clearFolder(_, let root, .mac) = item.action, !root.isEmpty,
+              item.kind != .npmCache || root.hasSuffix("/_cacache") else { return nil }
+        return root
+    }
+
+    public static let cacheGrowthExplanation = "After each of two cleanups, this folder grew by at least 1 GB and regained at least half the space removed."
+
+    static func significantGrowth(_ increase: Int64, drop: Int64) -> Bool {
+        increase >= 1_000_000_000 && increase >= drop / 2 + drop % 2
     }
 
     struct Rule {

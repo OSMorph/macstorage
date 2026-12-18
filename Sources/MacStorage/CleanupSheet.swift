@@ -101,7 +101,9 @@ struct StepPreview: View {
             }
             Text(commandLine).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
                 .padding(6).frame(maxWidth: .infinity, alignment: .leading).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
-            if case .clearFolder(_, let root, _) = step.item.action { Text("Resolved: \(root)").font(.caption).foregroundStyle(.secondary) }
+            if case .clearFolder(_, let root, _) = step.item.action {
+                CacheFolderPaths(reported: root, resolved: step.item.resolvedPath)
+            }
             ForEach(warnings, id: \.self) { Label($0, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(Color.warningText) }
             if !step.approvedTargets.isEmpty {
                 // In a List row, SwiftUI exposed the DisclosureGroup as a heading with no action.

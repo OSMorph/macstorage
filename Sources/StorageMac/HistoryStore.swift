@@ -55,11 +55,26 @@ public struct HistoryStore: Sendable {
     }
 
     public func save(_ snapshot: Snapshot) throws {
-        try write(snapshot, to: snapshotURL)
         try Self.lock.withLock {
             var history = try unlockedHistory()
+            // ISO dates lose fractions, and identical owner totals can hide different
+            // caches. Record a tie before replacing the detail so a crash between
+            // writes can't pair the new detail with a unique older summary.
+            let second = snapshot.date.timeIntervalSince1970.rounded(.down)
+            let collision = history.scans.contains { $0.date.timeIntervalSince1970 == second }
             history.scans.append(ScanSummary(snapshot))
+            if !collision { try write(snapshot, to: snapshotURL) }
             try write(history, to: historyURL)
+            if collision {
+                do { try write(snapshot, to: snapshotURL) }
+                catch {
+                    // Restore the old pair for a retry. If even this write fails,
+                    // the tie still prevents advice from using mismatched files.
+                    history.scans.removeLast()
+                    try? write(history, to: historyURL)
+                    throw error
+                }
+            }
         }
     }
 
@@ -108,18 +123,26 @@ public struct HistoryStore: Sendable {
     /// Brings History up to date with the full records: runs that were journaled but never
     /// finished (the app quit or crashed mid-run), and runs whose full record changed after
     /// their compact copy was written (a later save stopped halfway). Returns those runs.
+    /// Report any gap where we can't tell which cleanups were attempted.
     @discardableResult
-    public func recoverJournaledRuns() -> [RunRecord] {
+    public func recoverJournaledRuns(onIncomplete: () -> Void = {}) -> [RunRecord] {
         let runs = folder.appending(path: "Runs")
-        let files = (try? FileManager.default.contentsOfDirectory(atPath: runs.path)) ?? []
+        let files: [String]
+        do { files = try FileManager.default.contentsOfDirectory(atPath: runs.path) }
+        catch CocoaError.fileReadNoSuchFile { return [] }
+        catch { onIncomplete(); return [] }
         let compact = Dictionary(loadHistory().runs.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         // Every full record is compared with its compact copy: a run's copy can be out of
         // date however recently history.json itself was written.
         let stale = files.compactMap { name -> RunRecord? in
-            guard let id = UUID(uuidString: (name as NSString).deletingPathExtension), let full = fullRun(id) else { return nil }
+            guard name.hasSuffix(".json"), let id = UUID(uuidString: (name as NSString).deletingPathExtension) else { return nil }
+            guard let full = fullRun(id), full.id == id else {
+                if compact[id] == nil { onIncomplete() }
+                return nil
+            }
             return compact[id] == Self.compacted(full) ? nil : full
         }
-        for run in stale { try? save(run) }
+        for run in stale { _ = try? save(run) }
         return stale
     }
 

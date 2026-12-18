@@ -252,22 +252,26 @@ struct HistoryView: View {
             Picker("To", selection: $to) { ForEach(scans.indices, id: \.self) { Text(label(scans[$0])).tag($0) } }.fixedSize()
         }
         let changes = h.changes(from: from, to: to)
-        Table(changes, columns: {
-            TableColumn("Owner") { (c: OwnerChange) in Text(c.name) }
-            TableColumn("Change") { (c: OwnerChange) in
-                Label(c.delta > 0 ? "grew \(formatBytes(c.delta))" : "shrank \(formatBytes(-c.delta))", systemImage: c.delta > 0 ? "arrow.up" : "arrow.down")
-                    .foregroundStyle(c.delta > 0 ? Color.errorText : Color.successText).monospacedDigit()
-            }.width(150)
-            TableColumn("Last scans") { (c: OwnerChange) in
-                Chart(segmented(c.series), id: \.index) { p in
-                    LineMark(x: .value("i", p.index), y: .value("b", Double(p.value)), series: .value("Segment", p.segment))
-                    if p.isAlone { PointMark(x: .value("i", p.index), y: .value("b", Double(p.value))).symbolSize(8) }
-                }
-                    .chartXAxis(.hidden).chartYAxis(.hidden).frame(width: 90, height: 20).accessibilityHidden(true)
-            }.width(100)
-            TableColumn("Why") { (c: OwnerChange) in Text(c.notes.joined(separator: "; ")).foregroundStyle(.secondary) }
-        })
-        .frame(height: CGFloat(max(changes.count, 1)) * 30 + 40)
+        if from != to && changes.isEmpty {
+            Text("No size changes to show for owners measured in both scans.")
+        } else {
+            Table(changes, columns: {
+                TableColumn("Owner") { (c: OwnerChange) in Text(c.name) }
+                TableColumn("Change") { (c: OwnerChange) in
+                    Label(c.delta > 0 ? "grew \(formatBytes(c.delta))" : "shrank \(formatBytes(-c.delta))", systemImage: c.delta > 0 ? "arrow.up" : "arrow.down")
+                        .foregroundStyle(c.delta > 0 ? Color.errorText : Color.successText).monospacedDigit()
+                }.width(150)
+                TableColumn("Last scans") { (c: OwnerChange) in
+                    Chart(segmented(c.series), id: \.index) { p in
+                        LineMark(x: .value("i", p.index), y: .value("b", Double(p.value)), series: .value("Segment", p.segment))
+                        if p.isAlone { PointMark(x: .value("i", p.index), y: .value("b", Double(p.value))).symbolSize(8) }
+                    }
+                        .chartXAxis(.hidden).chartYAxis(.hidden).frame(width: 90, height: 20).accessibilityHidden(true)
+                }.width(100)
+                TableColumn("Why") { (c: OwnerChange) in Text(c.notes.joined(separator: "; ")).foregroundStyle(.secondary) }
+            })
+            .frame(height: CGFloat(max(changes.count, 1)) * 30 + 40)
+        }
     }
 
     private func label(_ s: ScanSummary) -> String { s.date.formatted(date: .abbreviated, time: .omitted) }
@@ -279,17 +283,43 @@ struct HistoryView: View {
     }
 }
 
-/// Every cleanup run, with its receipt. Shown in every History state.
+/// Cache observations and every cleanup run, with its receipt. Shown in every History state.
 struct CleanupsLog: View {
     @Bindable var model: AppModel
-    /// The History scroll view, to bring a receipt opened from elsewhere into view.
     let scroll: ScrollViewProxy
+    @State private var expandedCaches: Set<String> = []
     @State private var open: Set<UUID> = []
     /// A receipt opened from elsewhere, scrolled to again once its text is shown.
     @State private var revealing: UUID?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            let growth = model.cacheChanges.filter { $0.advice != nil }
+            if !growth.isEmpty {
+                Text("Caches that grew back").font(.headline).accessibilityAddTraits(.isHeader)
+                ForEach(growth) { change in
+                    DisclosureGroup(isExpanded: Binding(
+                        get: { expandedCaches.contains(change.id) },
+                        set: { if $0 { expandedCaches.insert(change.id) } else { expandedCaches.remove(change.id) } }
+                    )) {
+                        CacheIntervals(model: model, change: change)
+                    } label: {
+                        Text(change.headline ?? change.name).monospacedDigit()
+                    }
+                    .id(change.id)
+                }
+            }
+            let other = model.cacheChanges.filter { $0.advice == nil }
+            if !other.isEmpty {
+                Text("Cache changes").font(.headline).accessibilityAddTraits(.isHeader)
+                ForEach(other) { change in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(change.name).fontWeight(.medium)
+                        CacheIntervals(model: model, change: change)
+                    }
+                    .id(change.id)
+                }
+            }
             if !model.history.runs.isEmpty {
                 Text("Cleanups").font(.headline)
                 ForEach(model.history.runs) { run in
@@ -308,7 +338,15 @@ struct CleanupsLog: View {
                 }
             }
         }
-        // "View its receipt" and "Open in History" can arrive while History is already showing.
+        // A link can arrive while History is already showing, even for an open row.
+        .onChange(of: model.openCacheID, initial: true) {
+            guard let id = model.openCacheID else { return }
+            model.openCacheID = nil
+            guard model.cacheChanges.contains(where: { $0.id == id }) else { return }
+            revealing = nil
+            expandedCaches.insert(id)
+            Task { @MainActor in scroll.scrollTo(id, anchor: .center) }
+        }
         .onChange(of: model.openRunID, initial: true) { reveal() }
     }
 
@@ -346,6 +384,81 @@ struct CleanupsLog: View {
     }
 
     private func toggle(_ id: UUID) { if open.contains(id) { open.remove(id) } else { open.insert(id) } }
+}
+
+private struct CacheIntervals: View {
+    let model: AppModel
+    let change: CacheChange
+
+    var body: some View {
+        let style = dateStyle
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Folder size on disk").fontWeight(.medium)
+                Spacer()
+                if case .atScan = change.intervals.last?.next {
+                    Button("View cache") { model.show(owner: change.ownerID, item: change.id) }
+                        .buttonStyle(.link).accessibilityLabel("View cache for \(change.name)")
+                }
+            }
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                GridRow {
+                    Text("Cleanup")
+                    Text("Before → after cleanup")
+                    Text("Next observation")
+                }
+                .font(.caption.weight(.semibold)).foregroundStyle(.primary)
+                // Keep the run UUID as a scroll target only on the receipt below.
+                ForEach(change.intervals, id: \.date) { interval in
+                    let date = interval.date.formatted(style)
+                    let before = formatBytes(interval.before), after = formatBytes(interval.after)
+                    GridRow(alignment: .firstTextBaseline) {
+                        Text(date)
+                        Text("\(before) → \(after)")
+                            .accessibilityLabel("Before cleanup, \(before). After cleanup, \(after).")
+                        observation(interval.next, style: style)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("View receipt") { model.openRunID = interval.id }
+                            .buttonStyle(.link).accessibilityLabel("View receipt for \(change.name), \(date)")
+                    }
+                }
+            }
+            if change.advice != nil {
+                Text(Rules.cacheGrowthExplanation).font(.callout).foregroundStyle(.primary)
+                    .snapshotMarker("cache-growth")
+            }
+        }
+        .monospacedDigit()
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(10)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var dateStyle: Date.FormatStyle {
+        let sameDay = change.intervals.contains { interval in
+            switch interval.next {
+            case .pending: false
+            case .beforeCleanup(let date, _), .atScan(let date, _), .unmeasured(let date), .relocated(let date):
+                Calendar.current.isDate(interval.date, inSameDayAs: date)
+            }
+        }
+        return .init(date: .abbreviated, time: sameDay ? .standard : .omitted)
+    }
+
+    @ViewBuilder
+    private func observation(_ next: CacheChange.Observation, style: Date.FormatStyle) -> some View {
+        switch next {
+        case .beforeCleanup(let date, let bytes), .atScan(let date, let bytes):
+            let text = Text("\(date.formatted(style)), \(next.label) · \(formatBytes(bytes))")
+            if change.intervals.count == 1 { text.snapshotMarker("cache-single") } else { text }
+        case .pending:
+            Text(next.label).snapshotMarker("cache-pending")
+        case .unmeasured(let date):
+            Text("\(date.formatted(style)) · \(next.label)").snapshotMarker("cache-unmeasured")
+        case .relocated(let date):
+            Text("\(date.formatted(style)) · \(next.label)")
+        }
+    }
 }
 
 /// A run's receipt, the same text as the saved file, read from the full record (History
@@ -426,23 +539,26 @@ struct CleanupView: View {
                         let items = s.owners.flatMap { o in o.items.filter { $0.tier == tier && $0.isAutomaticCleanup && !acc.cleaned.contains($0.id) }.map { (o, $0) } }
                         SwiftUI.Section {
                             ForEach(items, id: \.1.id) { owner, item in
-                                Toggle(isOn: Binding(get: { model.selected.contains(item.id) },
-                                                     set: { on in if on { model.selected.insert(item.id) } else { model.selected.remove(item.id) } })) {
-                                    HStack {
-                                        VStack(alignment: .leading) {
-                                            Text("\(owner.name) · \(item.name)")
-                                            Text(commandText(item)).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Toggle(isOn: Binding(get: { model.selected.contains(item.id) },
+                                                         set: { on in if on { model.selected.insert(item.id) } else { model.selected.remove(item.id) } })) {
+                                        HStack {
+                                            VStack(alignment: .leading) {
+                                                Text("\(owner.name) · \(item.name)")
+                                                Text(commandText(item)).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
+                                            }
+                                            Spacer()
+                                            if model.cleanupState.partlyCleaned[item.id] != nil {
+                                                Text("partly cleaned since this scan").font(.caption).foregroundStyle(.secondary)
+                                            }
+                                            Text(item.action.destination?.label ?? "").font(.caption).foregroundStyle(.secondary)
+                                            HStack(spacing: 2) { if item.reclaimableIsUpperBound { Text("≤").accessibilityLabel("At most") }; MeasureText(measure: item.reclaimable) }
+                                                .frame(width: 90, alignment: .trailing)
                                         }
-                                        Spacer()
-                                        if model.cleanupState.partlyCleaned[item.id] != nil {
-                                            Text("partly cleaned since this scan").font(.caption).foregroundStyle(.secondary)
-                                        }
-                                        Text(item.action.destination?.label ?? "").font(.caption).foregroundStyle(.secondary)
-                                        HStack(spacing: 2) { if item.reclaimableIsUpperBound { Text("≤").accessibilityLabel("At most") }; MeasureText(measure: item.reclaimable) }
-                                            .frame(width: 90, alignment: .trailing)
                                     }
+                                    .toggleStyle(.checkbox)
+                                    CacheSuggestion(model: model, itemID: item.id, marker: "cleanup-growth")
                                 }
-                                .toggleStyle(.checkbox)
                             }
                         } header: {
                             HStack {

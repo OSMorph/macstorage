@@ -199,6 +199,20 @@ public struct FreeSpace: Codable, Equatable, Sendable {
     fileprivate static func reading(_ bytes: Int64?) -> Int64? { bytes.flatMap { $0 >= 0 ? $0 : nil } }
 }
 
+/// Allocated bytes at the same resolved folder before and after a complete measurement.
+/// The step's measured reduction still uses private bytes.
+public struct CacheSizes: Codable, Equatable, Sendable {
+    public var before: Int64
+    public var after: Int64
+    public var resolvedRoot: String
+
+    public init(before: Int64, after: Int64, resolvedRoot: String) {
+        self.before = before
+        self.after = after
+        self.resolvedRoot = resolvedRoot
+    }
+}
+
 /// The single record of a cleanup run. Results, the receipt and History all read it.
 public struct RunRecord: Codable, Equatable, Identifiable, Sendable {
     public struct StepResult: Codable, Equatable, Sendable {
@@ -212,13 +226,16 @@ public struct RunRecord: Codable, Equatable, Identifiable, Sendable {
         /// Approved targets the app deliberately didn't touch, and why (changed since the
         /// scan, already gone, its checkout is in use again…). Not a failure: the run goes on.
         public var leftAlone: [String]
+        public var cacheSizes: CacheSizes?
 
-        public init(step: CleanupStep, outcome: StepOutcome, executed: [String] = [], trashed: [TrashEntry] = [], leftAlone: [String] = []) {
+        public init(step: CleanupStep, outcome: StepOutcome, executed: [String] = [], trashed: [TrashEntry] = [],
+                    leftAlone: [String] = [], cacheSizes: CacheSizes? = nil) {
             self.step = step
             self.outcome = outcome
             self.executed = executed
             self.trashed = trashed
             self.leftAlone = leftAlone
+            self.cacheSizes = cacheSizes
         }
 
         public init(from decoder: Decoder) throws {
@@ -228,6 +245,7 @@ public struct RunRecord: Codable, Equatable, Identifiable, Sendable {
             executed = try c.decode([String].self, forKey: .executed)
             trashed = try c.decode([TrashEntry].self, forKey: .trashed)
             leftAlone = try c.decodeIfPresent([String].self, forKey: .leftAlone) ?? []
+            cacheSizes = try c.decodeIfPresent(CacheSizes.self, forKey: .cacheSizes)
         }
 
         /// "Done", "Partly done", "Partly done (some left alone)", "Skipped", "Not run" or "Failed".

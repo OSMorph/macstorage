@@ -53,31 +53,62 @@ public struct LanguageCachesProvider: Provider {
 
     public init() {}
 
-    /// A cache the tool can clear itself, found by asking the tool where it is. Only used when
-    /// the tool answers: the executor asks it again before clearing.
+    /// Scan and preflight ask the same tool for the folder its command clears.
+    static func cacheQuery(_ kind: ItemKind) -> (String, [String])? {
+        switch kind {
+        case .goModuleCache: ("go", ["env", "GOMODCACHE"])
+        case .goBuildCache: ("go", ["env", "GOCACHE"])
+        case .npmCache: ("npm", ["config", "get", "cache"])
+        case .uvCache: ("uv", ["cache", "dir"])
+        case .pipCache: ("pip3", ["cache", "dir"])
+        default: nil
+        }
+    }
+
     /// The part of a tool's cache folder its clean command empties, when not all of it:
     /// `npm cache clean` empties `_cacache` and leaves `_logs` and `_npx`.
-    static let clearedSubfolder: [ItemKind: String] = [.npmCache: "_cacache"]
+    private static let clearedSubfolder: [ItemKind: String] = [.npmCache: "_cacache"]
+
+    static func reportedRoot(_ kind: ItemKind, _ answer: String) -> String? {
+        // LF and CRLF each form one Character. Spaces and tabs are part of the name.
+        var path = answer
+        if path.last == "\n" || path.last == "\r\n" { path.removeLast() }
+        guard CacheFolder.validPath(path) else { return nil }
+        return path + (clearedSubfolder[kind].map { "/" + $0 } ?? "")
+    }
+
+    private typealias MeasuredCache = (fact: Fact, identity: FileIdentity)
 
     /// Returns the fact, or a coverage entry when the tool is installed but didn't answer.
-    private func clearable(_ ctx: ScanContext, _ kind: ItemKind, ask tool: String, _ args: [String]) async -> (Fact?, CoverageEntry?) {
+    private func cache(_ ctx: ScanContext, _ kind: ItemKind) async -> (MeasuredCache?, CoverageEntry?) {
+        guard let (tool, args) = kind == .pnpmStore ? ("pnpm", ["store", "path"]) : Self.cacheQuery(kind) else { return (nil, nil) }
+        let area = kind == .pnpmStore ? "pnpm store" : "\(tool) cache"
         guard let answer = await ctx.output(tool, args) else {
-            return (nil, ctx.tools.isInstalled(tool) ? ctx.unavailable(tool, area: "\(tool) cache", what: tool) : nil)
+            return (nil, ctx.tools.isInstalled(tool) ? ctx.unavailable(tool, area: area, what: tool) : nil)
         }
-        guard let answered = answer.split(separator: "\n").first.map({ String($0).trimmingCharacters(in: .whitespaces) }),
-              answered.hasPrefix("/") else {
-            return (nil, CoverageEntry(area: "\(tool) cache", status: .failed, detail: "\(tool) didn't report a cache folder, so its cache wasn't measured."))
+        guard let reported = Self.reportedRoot(kind, answer) else {
+            return (nil, CoverageEntry(area: area, status: .failed, detail: "\(tool) didn't report a single cache folder, so its cache wasn't measured."))
         }
-        let reported = answered + (Self.clearedSubfolder[kind].map { "/" + $0 } ?? "")
-        guard let identity = FileSizes.directoryIdentity(reported), !ctx.isProtected(reported) else { return (nil, nil) }
-        // Listed through the real path, so a symlinked cache folder shows what's really in it.
-        let options = ctx.walk(), real = FileSizes.realPath(reported) ?? reported
-        let (targets, size) = await offload { FileSizes.manifest(real, options) }
-        var fact = Fact(kind, onDisk: size.onDisk, sharedBytes: size.shared > 0 ? size.shared : nil, reclaimable: size.reclaimable,
-                        targets: targets, root: reported)
-        fact.targetsComplete = size.isComplete
-        fact.scopeGuard = .folder(identity)
-        return (fact, nil)
+        return (await Self.cacheFact(kind, reported, ctx.walk()), nil)
+    }
+
+    private static func cacheFact(_ kind: ItemKind, _ reported: String, _ options: WalkOptions) async -> MeasuredCache? {
+        await offload {
+            guard let folder = CacheFolder(reported, options) else { return nil }
+            if kind == .pnpmStore {
+                // pnpm alone decides what to prune. Don't make a manifest or a cleanup guard.
+                let size = FileSizes.measure(folder.resolved, options)
+                guard folder.unchanged else { return nil }
+                return (Fact(kind, onDisk: size.onDisk, reclaimable: size.reclaimable, path: reported), folder.identity)
+            }
+            let (targets, size) = FileSizes.manifest(folder.resolved, options)
+            guard folder.unchanged else { return nil }
+            var fact = Fact(kind, onDisk: size.onDisk, sharedBytes: size.shared > 0 ? size.shared : nil, reclaimable: size.reclaimable,
+                            targets: targets, root: reported, resolvedPath: folder.resolved)
+            fact.targetsComplete = size.isComplete
+            fact.scopeGuard = .folder(folder.identity)
+            return (fact, folder.identity)
+        }
     }
 
     /// A folder the app moves to the Trash as a whole, or one only the user handles.
@@ -90,26 +121,28 @@ public struct LanguageCachesProvider: Provider {
     }
 
     public func scan(_ ctx: ScanContext) async -> ProviderResult {
-        async let goMod = clearable(ctx, .goModuleCache, ask: "go", ["env", "GOMODCACHE"])
-        async let goBuild = clearable(ctx, .goBuildCache, ask: "go", ["env", "GOCACHE"])
-        async let npm = clearable(ctx, .npmCache, ask: "npm", ["config", "get", "cache"])
-        async let uv = clearable(ctx, .uvCache, ask: "uv", ["cache", "dir"])
-        async let pip = clearable(ctx, .pipCache, ask: "pip3", ["cache", "dir"])
-        let pnpmRoot = await ctx.output("pnpm", ["store", "path"])?.trimmingCharacters(in: .whitespacesAndNewlines)
-        var pnpm: Fact?
-        if let root = pnpmRoot, root.hasPrefix("/"), ctx.exists(root) {
-            let options = ctx.walk()
-            let s = await offload { FileSizes.measure(root, options) }
-            // Hard links into node_modules folders bound what a prune can free from above.
-            pnpm = Fact(.pnpmStore, onDisk: s.onDisk, reclaimable: s.reclaimable, path: root)
-        }
-
-        let asked = [await goMod, await goBuild, await npm, await uv, await pip]
+        async let goMod = cache(ctx, .goModuleCache)
+        async let goBuild = cache(ctx, .goBuildCache)
+        async let npm = cache(ctx, .npmCache)
+        async let uv = cache(ctx, .uvCache)
+        async let pip = cache(ctx, .pipCache)
+        async let pnpm = cache(ctx, .pnpmStore)
+        let asked = [await goMod, await goBuild, await npm, await uv, await pip, await pnpm]
         var failures = asked.compactMap(\.1)
-        if pnpmRoot == nil, ctx.tools.isInstalled("pnpm") { failures.append(ctx.unavailable("pnpm", area: "pnpm store", what: "pnpm")) }
-        let go = [asked[0].0, asked[1].0].compactMap { $0 }
-        let node = [asked[2].0, pnpm, await folder(ctx, .voltaToolchains, "~/.volta")].compactMap { $0 }
-        let python = [asked[3].0, asked[4].0, await folder(ctx, .poetryCache, "~/Library/Caches/pypoetry"), await folder(ctx, .pyenvVersions, "~/.pyenv/versions")].compactMap { $0 }
+        // No single command can claim a folder reported by more than one cache.
+        let reports = asked.compactMap(\.0)
+        var unique: [ItemKind: Fact] = [:]
+        for (fact, identity) in reports {
+            if reports.contains(where: { $0.fact.kind != fact.kind && $0.identity.isSameObject(as: identity) }) { continue }
+            unique[fact.kind] = fact
+        }
+        if unique.count < reports.count {
+            failures.append(CoverageEntry(area: "Shared cache folders", status: .skipped,
+                detail: "Multiple caches reported the same folder. Those caches were left out of totals and cleanup."))
+        }
+        let go = [unique[.goModuleCache], unique[.goBuildCache]].compactMap { $0 }
+        let node = [unique[.npmCache], unique[.pnpmStore], await folder(ctx, .voltaToolchains, "~/.volta")].compactMap { $0 }
+        let python = [unique[.uvCache], unique[.pipCache], await folder(ctx, .poetryCache, "~/Library/Caches/pypoetry"), await folder(ctx, .pyenvVersions, "~/.pyenv/versions")].compactMap { $0 }
         let settings = (ctx.tools as? Shell)?.tools.cacheSettings ?? [:]
         let cargo = settings["CARGO_HOME"] ?? "~/.cargo", rustup = settings["RUSTUP_HOME"] ?? "~/.rustup", gradle = settings["GRADLE_USER_HOME"] ?? "~/.gradle"
         let rust = [await folder(ctx, .cargoRegistry, cargo + "/registry"), await folder(ctx, .rustupToolchains, rustup + "/toolchains")].compactMap { $0 }
@@ -119,7 +152,8 @@ public struct LanguageCachesProvider: Provider {
             facts.isEmpty ? nil : Owner(id: id, name: name, kind: .developerTools,
                                         location: facts.compactMap(\.path).map(ctx.display).joined(separator: ", "), items: facts.map(Rules.item))
         }
-        return ProviderResult(owners: owners, coverage: [CoverageEntry(area: area, status: .measured, detail: owners.map(\.name).joined(separator: ", ") + ".")] + failures)
+        let coverage = owners.isEmpty ? [] : [CoverageEntry(area: area, status: .measured, detail: owners.map(\.name).joined(separator: ", ") + ".")]
+        return ProviderResult(owners: owners, coverage: coverage + failures)
     }
 }
 
@@ -128,13 +162,9 @@ extension LanguageCachesProvider {
     /// preview (a build or install adds files, and the step is then skipped). nil when the
     /// folder is gone or the list is incomplete.
     public static func refreshed(_ item: Item, _ ctx: ScanContext) async -> Item? {
-        guard case .clearFolder(_, let root, _) = item.action, !ctx.isProtected(root), let identity = FileSizes.directoryIdentity(root) else { return nil }
-        let real = FileSizes.realPath(root) ?? root, options = ctx.walk()
-        let (targets, size) = await offload { FileSizes.manifest(real, options) }
-        guard size.isComplete else { return nil }
-        var fact = Fact(item.kind, onDisk: size.onDisk, sharedBytes: size.shared > 0 ? size.shared : nil, reclaimable: size.reclaimable,
-                        targets: targets, root: root)
-        fact.scopeGuard = .folder(identity)
+        guard case .clearFolder(_, let root, .mac) = item.action, cacheQuery(item.kind) != nil,
+              clearedSubfolder[item.kind].map({ root.hasSuffix("/" + $0) }) ?? true,
+              let fact = await cacheFact(item.kind, root, ctx.walk())?.fact, fact.targetsComplete else { return nil }
         var fresh = Rules.item(fact)
         fresh.id = item.id
         return fresh

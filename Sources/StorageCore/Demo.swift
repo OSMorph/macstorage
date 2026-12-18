@@ -131,15 +131,65 @@ public enum Demo {
         return History(scans: scans)
     }
 
+    // MARK: Cache history
+
+    public enum CacheScenario: Equatable, Sendable {
+        case growth, single, pending, unmeasured
+    }
+
+    /// A small Go project. Both caches are safe choices, but only the build cache was cleared.
+    public static func cacheExample(_ scenario: CacheScenario) -> (snapshot: Snapshot, history: History) {
+        let build = "/Users/USER/Library/Caches/go-build", modules = "/Users/USER/go/pkg/mod"
+        let november2 = Date(timeIntervalSince1970: 1_793_620_800) // Noon UTC, 2026
+        func scan(_ day: Int, buildBytes: Int64?, free: Int64) -> Snapshot {
+            var cache = Fact(.goBuildCache, onDisk: buildBytes.map(Measure.bytes) ?? .notMeasured,
+                             targets: buildBytes.map { [Target(build + "/ab/sample-d", bytes: $0)] } ?? [],
+                             root: build, resolvedPath: build)
+            cache.targetsComplete = buildBytes != nil
+            let module = Fact(.goModuleCache, onDisk: .bytes(tenths(16)),
+                              targets: [Target(modules + "/example.org/sample@v1.0.0", bytes: tenths(16))],
+                              root: modules, resolvedPath: modules)
+            let owner = Owner(id: "go", name: "Go", kind: .developerTools, location: "~/Library/Caches/go-build, ~/go/pkg/mod",
+                              items: [cache, module].map(Rules.item))
+            return Snapshot(date: november2.addingTimeInterval(Double(day - 2) * 86_400), scanDuration: 60,
+                            disk: DiskUsage(total: gb(250), free: free, purgeable: 0, dataVolumeUsed: gb(140)),
+                            owners: [owner], coverage: [])
+        }
+        func cleanup(_ scan: Snapshot, id: Int, sizes: CacheSizes, measured: Int64) -> RunRecord {
+            let start = scan.date.addingTimeInterval(20 * 60)
+            let plan = CleanupPlan(snapshot: scan, selected: ["go/goBuildCache"], picks: [:], previewTime: start)
+            let steps = plan.steps.map { step in
+                RunRecord.StepResult(step: step, outcome: .done(measured: measured),
+                                     executed: [executed(step, previewTime: start)], cacheSizes: sizes)
+            }
+            return RunRecord(id: UUID(uuidString: "00000000-0000-4000-8000-00000000110\(id)")!,
+                             started: start, finished: start.addingTimeInterval(35), steps: steps)
+        }
+
+        let first = CacheSizes(before: tenths(30), after: tenths(2), resolvedRoot: build)
+        let second = CacheSizes(before: tenths(26), after: tenths(1), resolvedRoot: build)
+        let nov2 = scan(2, buildBytes: first.before, free: gb(40))
+        let nov5 = scan(5, buildBytes: second.before, free: gb(38))
+        var runs = [cleanup(nov5, id: 5, sizes: second, measured: tenths(22))]
+        if scenario != .single { runs.append(cleanup(nov2, id: 2, sizes: first, measured: tenths(26))) }
+        var scans = [ScanSummary(nov2), ScanSummary(nov5)]
+        if scenario == .pending { return (nov5, History(scans: scans, runs: runs)) }
+        let nov8 = scan(8, buildBytes: scenario == .unmeasured ? nil : tenths(24), free: gb(39))
+        scans.append(ScanSummary(nov8))
+        return (nov8, History(scans: scans, runs: runs))
+    }
+
     // MARK: Free space around a cleanup
 
     /// The walkthrough run's free-space readings. Canned: demo mode reads nothing.
     public static let walkthroughFreeSpace = FreeSpace(before: gb(511.8), after: gb(546.9))
 
-    /// When demo mode's next simulated event happens: a run 20 minutes, a Trash deletion 10
-    /// minutes, after the latest event in `runs` (the walkthrough scan if nothing ran yet).
+    /// A run starts 20 minutes after the latest scan or event. A Trash deletion is 10
+    /// minutes after the latest event in `runs` (the walkthrough scan if nothing ran yet).
     /// Never read from the clock, so dates stay the same across launches and appearances.
-    public static func nextRunStart(after runs: [RunRecord]) -> Date { latestEvent(runs).addingTimeInterval(20 * 60) }
+    public static func nextRunStart(after runs: [RunRecord], scan: Date = scanDate) -> Date {
+        max(scan, latestEvent(runs)).addingTimeInterval(20 * 60)
+    }
     public static func nextTrashDeletion(after runs: [RunRecord]) -> Date { latestEvent(runs).addingTimeInterval(10 * 60) }
     static func latestEvent(_ runs: [RunRecord]) -> Date { runs.flatMap { [$0.finished] + $0.trashDeletions.map(\.date) }.max() ?? scanDate }
 

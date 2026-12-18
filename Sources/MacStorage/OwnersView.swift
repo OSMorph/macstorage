@@ -165,6 +165,7 @@ struct Inspector: View {
                 SizeBox(value: MeasureText(measure: item.onDisk), caption: item.sharedBytes.map { "on disk, including \(formatBytes($0)) shared with clones elsewhere" } ?? "on disk")
                 SizeBox(value: reclaimValue(item), caption: reclaimCaption(item))
             }
+            CacheSuggestion(model: model, itemID: item.id, marker: "owner-growth")
             Text(item.explanation).fixedSize(horizontal: false, vertical: true)
             if let basis = item.basis { Text(basis).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             ActionBox(item: item)
@@ -213,6 +214,25 @@ struct Inspector: View {
     }
 }
 
+struct CacheSuggestion: View {
+    let model: AppModel
+    let itemID: String
+    let marker: String
+
+    var body: some View {
+        if let change = model.cacheChanges.first(where: { $0.id == itemID }),
+           let headline = change.headline, let advice = change.advice {
+            Callout(headline) {
+                Text(advice).fixedSize(horizontal: false, vertical: true)
+                Button("See history") { model.showCacheHistory(itemID) }
+                    .buttonStyle(.link).accessibilityLabel("See history for \(change.name)")
+            }
+            .font(.callout).monospacedDigit()
+            .snapshotMarker(marker)
+        }
+    }
+}
+
 /// What the app would run, or what the user has to do, for an item.
 struct ActionBox: View {
     let item: Item
@@ -226,7 +246,7 @@ struct ActionBox: View {
             Text("Only if a fresh listing still matches the \(plural(item.targets.count, item.targetUnit)) below.").font(.caption).foregroundStyle(.secondary)
         case .clearFolder(let c, let root, _):
             command("When you run cleanup, the app runs:", c.display())
-            Text("Resolved: \(root)").font(.caption).foregroundStyle(.secondary)
+            CacheFolderPaths(reported: root, resolved: item.resolvedPath)
         case .moveToTrash:
             command("When you run cleanup, the app moves to the Trash:", plural(item.targets.count, item.targetUnit) + (item.path.map { " in \($0)" } ?? ""))
         case .userRunsCommand(let c, let admin):
@@ -247,6 +267,24 @@ struct ActionBox: View {
             Text(text).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
                 .padding(6).frame(maxWidth: .infinity, alignment: .leading).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
         }
+    }
+}
+
+struct CacheFolderPaths: View {
+    let reported: String
+    let resolved: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Reported folder · \(reported)")
+            if let resolved, !resolved.isEmpty {
+                if resolved != reported { Text("Resolved folder · \(resolved)") }
+            } else {
+                Text("No resolved path was recorded.")
+            }
+        }
+        .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
     }
 }
 

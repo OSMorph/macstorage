@@ -231,6 +231,8 @@ public struct Item: Codable, Identifiable, Equatable, Sendable {
     public var targetsComplete: Bool
     /// The folder the item lives in, for Reveal in Finder and folder attribution.
     public var path: String?
+    /// A cache folder's actual location, when the scan could resolve it.
+    public var resolvedPath: String?
     /// For app caches: the app that must not be running while its cache is trashed.
     public var appBundleID: String?
     /// Checked right before the item's command runs.
@@ -240,7 +242,7 @@ public struct Item: Codable, Identifiable, Equatable, Sendable {
                 reclaimable: Measure, reclaimableIsUpperBound: Bool = false, tier: Tier,
                 explanation: String, basis: String? = nil, action: Action = .none,
                 targets: [Target] = [], targetUnit: String = "item", targetsComplete: Bool = true,
-                path: String? = nil, appBundleID: String? = nil, scopeGuard: ScopeGuard? = nil) {
+                path: String? = nil, resolvedPath: String? = nil, appBundleID: String? = nil, scopeGuard: ScopeGuard? = nil) {
         self.id = id
         self.kind = kind
         self.name = name
@@ -256,6 +258,7 @@ public struct Item: Codable, Identifiable, Equatable, Sendable {
         self.targetUnit = targetUnit
         self.targetsComplete = targetsComplete
         self.path = path
+        self.resolvedPath = resolvedPath
         self.appBundleID = appBundleID
         self.scopeGuard = scopeGuard
     }

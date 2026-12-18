@@ -43,6 +43,144 @@ public struct History: Codable, Equatable, Sendable {
     }
 }
 
+/// One cache's latest measured drops, oldest first. Only a repeated increase has advice.
+public struct CacheChange: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let ownerID: String
+    public let name: String
+    public let intervals: [Interval]
+    public let advice: String?
+
+    public var headline: String? {
+        guard advice != nil, let increase = intervals.last?.increase else { return nil }
+        return "\(name) grew by \(ByteFormat.string(increase)) since the last cleanup."
+    }
+
+    public struct Interval: Identifiable, Equatable, Sendable {
+        /// The receipt's run ID and start time.
+        public let id: UUID
+        public let date: Date
+        public let before: Int64
+        public let after: Int64
+        public let next: Observation
+
+        public var increase: Int64? {
+            switch next {
+            case .beforeCleanup(_, let bytes), .atScan(_, let bytes): bytes - after
+            default: nil
+            }
+        }
+    }
+
+    public enum Observation: Equatable, Sendable {
+        case beforeCleanup(date: Date, bytes: Int64)
+        case atScan(date: Date, bytes: Int64)
+        case pending
+        case unmeasured(date: Date)
+        case relocated(date: Date)
+
+        public var label: String {
+            switch self {
+            case .beforeCleanup: "before cleanup"
+            case .atScan: "at scan"
+            case .pending: "Scan again to check this cache."
+            case .unmeasured: "This scan couldn’t measure this cache."
+            case .relocated: "The cache folder changed."
+            }
+        }
+    }
+}
+
+// HistoryStore's ISO timestamps discard fractions of a second.
+private extension Date {
+    var savedSecond: Date { Date(timeIntervalSince1970: timeIntervalSince1970.rounded(.down)) }
+}
+
+extension History {
+    /// Pass the saved snapshot, never a refreshed item list. A snapshot can have reached
+    /// disk without its summary if saving stopped between the two writes.
+    public func cacheChanges(for snapshot: Snapshot, unsavedRunIDs: Set<UUID> = []) -> [CacheChange] {
+        let scanDate = snapshot.date.savedSecond
+        guard !runs.isEmpty, !snapshot.isPartial, let latest = scans.max(by: { $0.date < $1.date }),
+              latest.date.savedSecond == scanDate, scans.filter({ $0.date.savedSecond == scanDate }).count == 1,
+              Set(snapshot.owners.map(\.id)).count == snapshot.owners.count else { return [] }
+        var summary = ScanSummary(snapshot, events: latest.events)
+        summary.date = latest.date
+        guard summary == latest else { return [] }
+
+        // Group planned steps before looking at outcomes. A failed attempt must still
+        // occupy its place, even if it has no samples or a different folder.
+        var runCounts: [UUID: Int] = [:]
+        var byItem: [String: [(run: RunRecord, result: RunRecord.StepResult)]] = [:]
+        for run in runs.sorted(by: { $0.started > $1.started }) {
+            runCounts[run.id, default: 0] += 1
+            for result in run.steps { byItem[result.step.id, default: []].append((run, result)) }
+        }
+        return byItem.compactMap { id, steps -> CacheChange? in
+            let step = steps[0].result.step, item = step.item
+            let parts = id.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let advice = Rules.cacheAdvice(for: item.kind), parts.count == 2, !parts[0].isEmpty,
+                  parts[1] == item.kind.rawValue || parts[1].hasPrefix(item.kind.rawValue + ":"),
+                  !steps.contains(where: { unsavedRunIDs.contains($0.run.id) }) else { return nil }
+            let ownerID = String(parts[0])
+            var endpoint: Item?
+            for owner in snapshot.owners {
+                for candidate in owner.items where candidate.id == id {
+                    guard endpoint == nil, owner.id == ownerID, candidate.kind == item.kind else { return nil }
+                    endpoint = candidate
+                }
+            }
+
+            // A third attempt can tie or overlap the second one, making the pair ambiguous.
+            func drop(at i: Int) -> CacheDrop? {
+                let (run, result) = steps[i], planned = result.step.item
+                guard runCounts[run.id] == 1, run.started <= run.finished,
+                      steps.dropFirst(i + 1).allSatisfy({ max($0.run.started, $0.run.finished).savedSecond < run.started.savedSecond }),
+                      planned.kind == item.kind, result.step.destination == .mac, let root = Rules.cacheRoot(planned),
+                      result.outcome.isDone, result.leftAlone.isEmpty, planned.targetsComplete,
+                      case .bytes(let measured) = planned.onDisk, measured >= 0,
+                      let sizes = result.cacheSizes, sizes.before > sizes.after, sizes.after >= 0,
+                      !sizes.resolvedRoot.isEmpty, planned.resolvedPath == sizes.resolvedRoot else { return nil }
+                return CacheDrop(run: run, root: root, sizes: sizes)
+            }
+            guard let last = drop(at: 0) else { return nil }
+            var intervals: [CacheChange.Interval] = []
+            if steps.count > 1, let previous = drop(at: 1) {
+                let date = last.run.started.savedSecond
+                let same = previous.root == last.root && previous.sizes.resolvedRoot == last.sizes.resolvedRoot
+                intervals.append(previous.interval(next: same ? .beforeCleanup(date: date, bytes: last.sizes.before) : .relocated(date: date)))
+            }
+            intervals.append(last.interval(next: last.observation(at: scanDate, item: endpoint)))
+            let repeated = intervals.count == 2 && intervals.allSatisfy { interval in
+                guard let increase = interval.increase else { return false }
+                return Rules.significantGrowth(increase, drop: interval.before - interval.after)
+            }
+            return CacheChange(id: id, ownerID: ownerID, name: "\(step.ownerName) · \(item.name)",
+                               intervals: intervals, advice: repeated ? advice : nil)
+        }.sorted { $0.id < $1.id }
+    }
+}
+
+private struct CacheDrop {
+    let run: RunRecord
+    let root: String
+    let sizes: CacheSizes
+
+    func interval(next: CacheChange.Observation) -> CacheChange.Interval {
+        .init(id: run.id, date: run.started.savedSecond, before: sizes.before, after: sizes.after, next: next)
+    }
+
+    func observation(at date: Date, item: Item?) -> CacheChange.Observation {
+        guard run.finished.savedSecond < date else { return .pending }
+        guard let item, let reported = Rules.cacheRoot(item) else { return .unmeasured(date: date) }
+        guard reported == root else { return .relocated(date: date) }
+        guard let resolved = item.resolvedPath, !resolved.isEmpty else { return .unmeasured(date: date) }
+        guard resolved == sizes.resolvedRoot else { return .relocated(date: date) }
+        guard item.targetsComplete, case .bytes(let bytes) = item.onDisk, bytes >= 0 else { return .unmeasured(date: date) }
+        return .atScan(date: date, bytes: bytes)
+    }
+}
+
 /// What History keeps of each scan: totals per owner, not every item.
 public struct ScanSummary: Codable, Equatable, Sendable {
     public var date: Date

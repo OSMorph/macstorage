@@ -1,6 +1,6 @@
 # macstorage: plan
 
-Status: **M0 done. M1 (UI/UX design) settled over five review rounds. A first implementation of M2–M5 is tagged as 0.1.0 to 0.1.2. R1, cleanup receipts with free-space readings (proposed 0.2.0), is being implemented and isn't released.** Checking the app on a managed (MDM) Mac is still deferred. Personal project, shared publicly with no support commitment (see "Repository").
+Status: **M0 done. M1 (UI/UX design) settled over five review rounds. A first implementation of M2–M5 is tagged as 0.1.0 to 0.1.2. R1, cleanup receipts with free-space readings (proposed 0.2.0), passed CI on Linux and macOS. R2, caches that grew back, is in progress. Neither has been released.** Checking the app on a managed (MDM) Mac is still deferred. Personal project, shared publicly with no support commitment (see "Repository").
 
 ## Goal
 
@@ -156,10 +156,24 @@ Built so far:
 - **Charts** of space used per scan, for the whole disk or one owner.
 - **Days until full**, from the trend over the last five scans, once they span four weeks and usage is growing.
 
+**Caches that grew back (R2, in progress).** History checks the Go build cache, Go module cache, npm cache (only the `_cacache` subfolder), uv cache and pip cache separately. An owner's total can't tell which cache grew. Go's build cache could grow by exactly as much as its module cache shrank.
+
+The scan checks these five caches and the pnpm store for shared folders. If two or more point to the same physical folder, even through different paths, the scan leaves all affected entries out of owner totals and cleanup. Nesting alone doesn't trigger this check. **Scan coverage → Shared cache folders** explains why the entries were skipped.
+
+The last two attempts to clear a cache must both have succeeded and reduced its size on disk (allocated bytes). The reported path and the resolved path must each stay the same across readings. By owner and the cleanup preview show both paths when they differ. History compares the folder's size over two intervals.
+
+1. From just after the first cleanup to just before the second.
+2. From just after the second cleanup to the latest saved scan, which must have started after that cleanup finished.
+
+In each interval the folder must grow by **at least 1 GB** (1,000,000,000 bytes) and regain **at least half** of what it lost in the preceding cleanup. History shows the dated readings and links to both receipts. Folder sizes alone can't tell how much free space the Mac gained.
+
+A single interval stays in History under **Cache changes**. History also says when a newer scan is needed, the scan couldn't measure the cache or the folder changed. Missing or conflicting readings rule out advice. A missing size never counts as zero. Older records without folder sizes can't fill gaps, and a skipped, partial or failed attempt breaks the sequence.
+
+When both intervals qualify, By owner and Cleanup suggest keeping the cache to avoid recompiling code or downloading packages again. The suggestion leaves tiers and checkboxes alone. Only you decide whether to untick the cache.
+
 Insights still to try (keep the ones that prove useful):
 - **What changed per item:** new, grown, shrunk and removed items (planned, R5).
 - **Growth rate per owner** ("untagged container images: +18 GB/week"), with recurring offenders pointed out.
-- **Space that comes back:** items cleaned that grow back within days (rebuildable caches). Cleaning them gives only temporary relief, and the app says so (planned for five caches, R2).
 - **Build-up patterns:** for example "12 new dated worktrees of one repo this month", or "test-image builds leave about N untagged images a day", which suggests a regular prune or a change to how builds are run.
 - **Did cleanup help:** each cleanup's measured reductions against how fast that space was used again. Long-term savings and attribution stay open.
 
@@ -211,11 +225,15 @@ Result: an updated plan with the paths, commands and distribution option confirm
 **M5: Cleanup**
 - Selection, preview, confirm, run, verify and log, as described above, starting with the Safe tier and adding the others once that flow has proven itself.
 
-**Releases after M5.** Each is usable without the later ones. R1 cleanup receipts with free-space readings (proposed 0.2.0, in progress). Then proposed: R2 caches that grew back, R3 a reviewed diagnostics export, R4 direct Nix roots, R5 "Since the last scan".
+**Releases after M5.** Each is usable without the later ones.
 
-**R1 evidence so far.** Written, not yet run in CI: Core tests for the run summary and receipt wording (`RunSummaryTests`), and Mac tests for when free space is read around a run, a stop, a refused journal and a later Trash deletion. The app records a later Trash deletion with its own readings. The screenshot checks require all 27 demo states at both window sizes in light and dark mode. Negative checks cover a missing sheet, a missing PNG and an unreadable PNG. Build and visual verification are pending.
+**R1. Cleanup receipts with free-space readings (proposed 0.2.0).** All 93 Linux tests and 203 macOS tests passed in CI, including checks for a later Trash deletion with its own readings. Reviewers inspected all 108 demo screenshots (27 states at two window sizes in light and dark mode). The checks caught a missing sheet and missing or unreadable PNGs. The universal app's signature was verified against the project's self-signed certificate and the zip checksum matched. R1 hasn't been notarized or released.
 
-**Evidence sources.** Recorded behavior on a real Mac comes only from the M0 report (one unmanaged Mac). A CI run on Linux and macOS runners is the evidence that a revision builds and its tests pass. Demo screenshots show the interface with synthetic data. Neither shows signing, installation, permissions or tool behavior on a real Mac.
+**R2. Caches that grew back (in progress).** `CacheChangeTests` covers the five eligible caches, both growth thresholds and gaps in the readings. Mac tests use temporary folders and simulated tools to check what happens when a cache is emptied, partly cleared, unreadable or replaced. The demo tour now requires 33 states at two window sizes in light and dark mode.
+
+**Proposed after R2.** R3 adds a reviewed diagnostics export, R4 shows direct Nix roots and R5 adds "Since the last scan".
+
+**Evidence sources.** The M0 report records observations on one unmanaged Mac. Demo screenshots show the interface with sample data. Installation, permissions and cleanup with real tools need separate checks.
 
 **Unverified on a real Mac**
 - Opening a browser download through Finder and "Open Anyway". M0 checked only that a `curl` download opens and that a browser download is refused.
@@ -223,6 +241,7 @@ Result: an updated plan with the paths, commands and distribution option confirm
 - Whether Full Disk Access survives an update signed with the same certificate.
 - Free-space readings: how much APFS accounting delays, VM trimming and other writers move them, and when Finder finishes a Trash deletion.
 - Real cleanup effects for each tool, and how each engine's VM disk file responds to pruning.
+- How cache readings change when a tool moves, recreates or only partly clears a folder, a build runs during cleanup or APFS clones share space. Growth can reflect useful work. Folder sizes alone can't tell which files came back.
 
 **Later**
 - Background scans (login item or LaunchAgent), low-space notifications, menu-bar extra showing free space and the biggest recent growth.

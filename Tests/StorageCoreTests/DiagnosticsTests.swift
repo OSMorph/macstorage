@@ -5,8 +5,8 @@ final class DiagnosticsTests: XCTestCase {
     // Handwritten examples of nix-store --gc --print-dead and -q --size as read by NixProvider.
     private let dead = ["--gc", "--print-dead"]
     private let sizes = ["-q", "--size"]
-    private let hash = "0123456789abcdfghijklmnpqrsvwxyz"
-    private var path: String { "/nix/store/\(hash)-private-widget-1.2+doc" }
+    private let storeHash = "0123456789abcdfghijklmnpqrsvwxyz"
+    private var path: String { "/nix/store/\(storeHash)-private-widget-1.2+doc" }
 
     private func paths(_ count: Int) -> [String] {
         (0..<count).map { "/nix/store/\(String(format: "%032d", $0))-private-widget-\($0)" }
@@ -20,7 +20,7 @@ final class DiagnosticsTests: XCTestCase {
 
     func testReviewedExamplesRoundTripAndPreserveRelationshipsAcrossCalls() throws {
         let another = path.replacingOccurrences(of: "private-widget-1.2+doc", with: "internal=tool_2")
-        let otherHash = path.replacingOccurrences(of: hash, with: String(repeating: "b", count: 32))
+        let otherHash = path.replacingOccurrences(of: storeHash, with: String(repeating: "b", count: 32))
         var session = Diagnostics.Session()
         session.record("nix-store", dead, status: .exit(0), elapsed: .milliseconds(1_234),
                        stdout: [path, another, otherHash, path].joined(separator: "\n") + "\n")
@@ -38,7 +38,7 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertTrue(reviewed.text.contains("1.234 s"))
         XCTAssertEqual(reviewed.replacementCount, 10)
         XCTAssertEqual(reviewed.omissionCount, 0)
-        for value in [hash, "private-widget", "internal=tool", String(repeating: "b", count: 32)] {
+        for value in [storeHash, "private-widget", "internal=tool", String(repeating: "b", count: 32)] {
             XCTAssertFalse(reviewed.text.contains(value))
             XCTAssertFalse(String(reflecting: session).contains(value))
         }
@@ -96,7 +96,7 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertEqual(reviewed.omissionCount, checks.count * 2)
         XCTAssertEqual(reviewed.replacementCount, 0)
         let retained = String(reflecting: session)
-        for secret in sentinels + ["UnknownSentinel", "qa-sentinel", "SecretBox", "hidden-file", "lx", hash, "private-widget"] {
+        for secret in sentinels + ["UnknownSentinel", "qa-sentinel", "SecretBox", "hidden-file", "lx", storeHash, "private-widget"] {
             XCTAssertFalse(retained.contains(secret))
             XCTAssertFalse(reviewed.text.contains(secret))
         }
@@ -129,8 +129,8 @@ final class DiagnosticsTests: XCTestCase {
         let bad = [
             String(repeating: "🧰", count: 70_000), "", path + "/bin", " " + path, path + " extra", path + "\u{0}",
             path + "\r", path + "\t", path + "é", path + "\u{2028}" + path, "'\(path)'", path + String(repeating: "a", count: 250),
-            "/nix/store/\(hash)-", "/nix/store/\(hash)-.", "/nix/store/\(hash.dropFirst())-hidden",
-            "/nix/store/e\(hash.dropFirst())-hidden", "/nix/store/\(hash.uppercased())-hidden",
+            "/nix/store/\(storeHash)-", "/nix/store/\(storeHash)-.", "/nix/store/\(storeHash.dropFirst())-hidden",
+            "/nix/store/e\(storeHash.dropFirst())-hidden", "/nix/store/\(storeHash.uppercased())-hidden",
         ]
         var session = Diagnostics.Session()
         session.record("nix-store", dead, status: .exit(0), elapsed: .zero, stdout: (bad + [path]).joined(separator: "\n"))
@@ -140,7 +140,7 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertEqual(Parse.paths(reviewed.text).count, 1)
         XCTAssertEqual(reviewed.replacementCount, 2)
         XCTAssertFalse(reviewed.text.contains("🧰"))
-        XCTAssertFalse(reviewed.text.contains(hash))
+        XCTAssertFalse(reviewed.text.contains(storeHash))
         XCTAssertEqual(String(decoding: reviewed.text.utf8, as: UTF8.self), reviewed.text)
     }
 

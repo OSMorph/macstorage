@@ -208,7 +208,7 @@ final class RunSummaryTests: XCTestCase {
         XCTAssertEqual(s.outcome, "0 of 4 steps done, 4 skipped.")
         XCTAssertEqual(s.columns.map(\.amount), ["Nothing removed", "Nothing removed", "Nothing removed"])
         XCTAssertTrue(s.columns.compactMap(\.note).isEmpty)
-        XCTAssertTrue(Receipt.text(run).contains("Nothing could be moved to the Trash: permission denied"))
+        XCTAssertTrue(Receipt.text(run).contains("Nothing could be moved to the Trash: permission denied\n  Approved (2 items):\n    ~/Example/a"))
         XCTAssertFalse(Receipt.text(run).contains("Measured after each step"))
         XCTAssertEqual(s.columns.map(\.details), [[], [], []], "no prediction for steps that didn't run")
         XCTAssertEqual(s.freeSpace.headline, "Free space on your Mac rose by 3.0 GB", "free space is observed whatever the steps did")
@@ -234,6 +234,37 @@ final class RunSummaryTests: XCTestCase {
         XCTAssertEqual(column(run, .mac)?.amount, "Failed · effect unknown", "never 0 bytes or No steps ran")
         XCTAssertNil(column(run, .mac)?.note)
         XCTAssertEqual(column(run, .mac)?.details, [])
+    }
+
+    /// A journal saved before a step marks that step failed with nothing recorded: the app may
+    /// have quit before or after the tool started, so the receipt never says it didn't run.
+    func testAFailureWithNothingRecordedHasUnknownExecution() {
+        var run = exampleRun()
+        run.steps[0].executed = []
+        XCTAssertTrue(Receipt.text(run).contains("DONE · Go · Build cache · 2.0 GB measured reduction · predicted 2.5 GB\n  Approved (1 item):\n"),
+                      "a step that removed something ran, even with nothing recorded")
+        let interrupted = "The app quit while this step was running, so its outcome wasn't recorded. Scan again to see what's left."
+        run.steps[1] = .init(step: run.steps[1].step, outcome: .failed(error: interrupted))
+        for i in 2...3 { run.steps[i] = .init(step: run.steps[i].step, outcome: .notRun(reason: "The app quit before this step started.")) }
+        run.freeSpace = FreeSpace(before: 24 * gb, after: nil)
+        let pending = "FAILED · Nix · Unused store paths · Effect unknown · predicted ≤ 3.0 GB\n  Error: \(interrupted)\n"
+        let notRun = "NOT RUN · Example · Cache · Not started\n  The app quit before this step started.\n  Planned, not executed:\n    ~/Example/a\n"
+        let full = Receipt.text(run)
+        assertInOrder(full, [pending + "  Approved (2 items) · execution unknown:\n    /nix/store/aaaa-example-1.0\n    /nix/store/bbbb-example-2.0\n", notRun])
+        XCTAssertFalse(full.contains("Planned, not executed:\n    /nix/store/aaaa-example-1.0"), "a failure is never shown as not executed")
+
+        run.isCompact = true
+        let compact = Receipt.text(run)
+        assertInOrder(compact, [pending + "  Approved targets still on record · execution unknown:\n    /nix/store/aaaa-example-1.0\n", notRun])
+        XCTAssertFalse(compact.contains("Planned, not executed:\n    /nix/store/aaaa-example-1.0"))
+
+        // A failure with its command on record keeps the command and the plain approved list.
+        run.steps[1].executed = ["nix-store --delete /nix/store/aaaa-example-1.0 /nix/store/bbbb-example-2.0   [failed: exit 1]"]
+        XCTAssertTrue(Receipt.text(run).contains("  Commands run:\n    nix-store --delete /nix/store/aaaa-example-1.0 /nix/store/bbbb-example-2.0   [failed: exit 1]\n"
+                                                 + "  Approved targets still on record:\n"))
+        run.isCompact = false
+        XCTAssertTrue(Receipt.text(run).contains("[failed: exit 1]\n  Approved (2 items):\n"))
+        XCTAssertFalse(Receipt.text(run).contains("execution unknown"))
     }
 
     func testAnUnstartedStepIsNotAFailure() {
@@ -337,18 +368,33 @@ final class RunSummaryTests: XCTestCase {
             "DONE · Example · Cache · 8.0 GB moved",
             "Deleted later from the Trash · 6.5 GB\n  ", " · 1 item\n    ~/Example/a\n  Free space on your Mac rose by 6.0 GB\n  27.0 GB before · 33.0 GB after\n"
                 + "  Other activity on this Mac affects free space. We can't tell how much of the change came from this deletion.\n"
-                + "  Refused (couldn't verify or delete):\n    ~/Example/b\n",
+                + "  Couldn't verify or finish deleting:\n    ~/Example/b\n",
             "Deleted later from the Trash · 2.0 GB\n  ", " · 1 item, including your picked files\n    ~/Example/b\n  Free space change wasn't measured\n  not measured before · 35.0 GB after\n",
             "\n0 bytes remaining in this record",
         ])
         XCTAssertFalse(text.contains("10.5 GB") || text.contains("14.5 GB"), "no sum of the run and its later deletions")
     }
 
-    func testADeletionThatRemovedNothingSaysSo() {
+    /// A refused entry may be one whose removal failed partway, so nothing claims it's intact.
+    func testADeletionWithNothingConfirmedStaysOnRecord() {
         var run = exampleRun()
-        run.trashDeletions = [.init(date: started, deleted: [], refused: ["~/Example/a"], freeSpace: FreeSpace(before: 27 * gb, after: 27 * gb))]
-        XCTAssertEqual(run.trashDeletions[0].title, "Nothing deleted later from the Trash")
+        let first = started.addingTimeInterval(3_600)
+        run.trashDeletions = [.init(date: first, deleted: [], refused: ["~/Example/a", "~/Example/b"], freeSpace: FreeSpace(before: 27 * gb, after: 27 * gb))]
+        XCTAssertEqual(run.trashDeletions[0].title, "No confirmed deletions from the Trash")
         XCTAssertEqual(run.summary.remaining, "8.0 GB remaining in this record")
+        let refused = "  Couldn't verify or finish deleting:\n    ~/Example/a\n    ~/Example/b\n"
+        assertInOrder(Receipt.text(run), ["No confirmed deletions from the Trash\n  \(first.formatted(date: .abbreviated, time: .shortened)) · 0 items\n"
+                                          + "  Free space on your Mac was unchanged\n  27.0 GB before · 27.0 GB after\n", refused, "\n8.0 GB remaining in this record"])
+
+        // A later event deletes one of them; the earlier event keeps its own evidence.
+        run.trashDeletions.append(.init(date: first.addingTimeInterval(60), deleted: [run.steps[2].trashed[0]], refused: ["~/Example/b"]))
+        XCTAssertEqual(run.trashDeletions.map(\.title), ["No confirmed deletions from the Trash", "Deleted later from the Trash · 6.0 GB"])
+        XCTAssertEqual(run.summary.remaining, "2.0 GB remaining in this record")
+        assertInOrder(Receipt.text(run), ["No confirmed deletions from the Trash\n", refused,
+                                          "Deleted later from the Trash · 6.0 GB\n", " · 1 item\n    ~/Example/a\n",
+                                          "  Couldn't verify or finish deleting:\n    ~/Example/b\n",
+                                          "\n2.0 GB remaining in this record"])
+        XCTAssertFalse(Receipt.text(run).contains("Nothing deleted"))
     }
 
     func testACompactCopySaysItsReceiptIsPartial() {

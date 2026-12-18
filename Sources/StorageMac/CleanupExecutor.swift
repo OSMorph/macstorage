@@ -231,19 +231,20 @@ public struct CleanupExecutor: Sendable {
         let after = before == nil ? nil : await usage(result.step)
         let freed = before.flatMap { b in after.map { max(0, b - $0) } }
         result.outcome = Self.withMeasured(result.outcome, freed)
-        if case .failed(let error) = result.outcome, freed == nil, !result.executed.isEmpty, result.step.approvedTargets.count > 1 {
+        // A tool that started may have removed some targets; one that never started removed nothing.
+        if case .failed(let error) = result.outcome, !result.executed.isEmpty, result.step.approvedTargets.count > 1 {
             result.outcome = .failedWithPossibleRemovals(error)
         }
         return result
     }
 
-    /// The outcome with the re-measured bytes. A failed command that still freed space was
-    /// partly done.
+    /// The outcome with the re-measured bytes. A failure stays a failure however usage moved:
+    /// other activity, or a measurement wider than the approved targets, moves it too. Only an
+    /// earlier invocation that succeeded makes a step partly done (see `execute`).
     static func withMeasured(_ outcome: StepOutcome, _ freed: Int64?) -> StepOutcome {
         switch outcome {
         case .done: .done(measured: freed)
         case .partial(_, let problems): .partial(measured: freed, problems: problems)
-        case .failed(let error) where (freed ?? 0) > 0: .partial(measured: freed, problems: [error])
         default: outcome
         }
     }

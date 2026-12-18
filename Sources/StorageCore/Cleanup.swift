@@ -284,9 +284,10 @@ public struct RunRecord: Codable, Equatable, Identifiable, Sendable {
 
         public var includedPickedFiles: Bool { deleted.contains(where: \.picked) }
 
-        /// "Deleted later from the Trash · 6.0 GB", or "Nothing deleted later from the Trash".
+        /// "Deleted later from the Trash · 6.0 GB", or "No confirmed deletions from the Trash":
+        /// a removal that failed may still have removed part of an entry.
         public var title: String {
-            deleted.isEmpty ? "Nothing deleted later from the Trash" : "Deleted later from the Trash · \(deleted.bytesText)"
+            deleted.isEmpty ? "No confirmed deletions from the Trash" : "Deleted later from the Trash · \(deleted.bytesText)"
         }
 
         /// Free space read for this deletion alone; a record without readings has two missing ones.
@@ -499,9 +500,21 @@ public enum Receipt {
             }
             // The approved list, always: a folder-clearing command doesn't name what it removed.
             if !s.approvedTargets.isEmpty {
-                let ran = !(r.executed.isEmpty && r.trashed.isEmpty && r.leftAlone.isEmpty)
                 let approved = run.isCompact ? "Approved targets still on record" : "Approved (\(plural(s.approvedTargets.count, s.item.targetUnit)))"
-                lines.append(ran ? "  \(approved):" : "  Planned, not executed:")
+                // The journal can lack an execution record even when the command started.
+                // A skipped Trash step can mean every move was attempted and failed.
+                let label: String
+                switch r.outcome {
+                case .failed where r.executed.isEmpty && r.trashed.isEmpty && r.leftAlone.isEmpty:
+                    label = approved + " · execution unknown"
+                case .notRun:
+                    label = "Planned, not executed"
+                case .skipped where s.destination != .trash:
+                    label = "Planned, not executed"
+                default:
+                    label = approved
+                }
+                lines.append("  \(label):")
                 lines += s.approvedTargets.map { "    \($0.id)" }
             }
             lines.append("")
@@ -512,7 +525,7 @@ public enum Receipt {
             lines += d.deleted.map { "    \($0.original)" }
             lines += freeSpaceLines(d.freeSpaceReadings, caveat: d.freeSpaceCaveat).map { "  " + $0 }
             if !d.refused.isEmpty {
-                lines.append("  Refused (couldn't verify or delete):")
+                lines.append("  Couldn't verify or finish deleting:")
                 lines += d.refused.map { "    \($0)" }
             }
             lines.append("")

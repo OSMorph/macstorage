@@ -6,20 +6,21 @@ import XCTest
 /// Runs no tools: answers from a script, records every call.
 final class FakeTools: ToolRunning, @unchecked Sendable {
     private let lock = NSLock()
-    private var answers: [(String) -> ToolOutput?]
+    private var answers: [(String) throws -> ToolOutput?]
     private(set) var calls: [String] = []
 
-    init(_ answers: [(String) -> ToolOutput?] = []) { self.answers = answers }
+    /// An answer that throws stands for a tool that couldn't be started.
+    init(_ answers: [(String) throws -> ToolOutput?] = []) { self.answers = answers }
 
     func isInstalled(_ tool: String) -> Bool { true }
 
     func run(_ tool: String, _ arguments: [String], timeout: Duration) async throws -> ToolOutput {
         let line = ([tool] + arguments).joined(separator: " ")
-        return lock.withLock {
+        return try lock.withLock {
             calls.append(line)
             // Scripted answers can record an event. Evaluate each at most once.
             for answer in answers {
-                if let output = answer(line) { return output }
+                if let output = try answer(line) { return output }
             }
             return ToolOutput(status: 0, stdout: "")
         }
@@ -469,6 +470,8 @@ final class CleanupSafetyTests: XCTestCase {
         XCTAssertEqual(recovered.freeSpace?.before, 24_000_000_000)
         XCTAssertNil(recovered.freeSpace?.after, "no end reading for a run that didn't end")
         XCTAssertEqual(store.loadHistory().runs.first?.freeSpace, recovered.freeSpace)
+        XCTAssertTrue(Receipt.text(recovered).contains(" · execution unknown:\n    b\n"))
+        XCTAssertFalse(Receipt.text(recovered).contains("Planned, not executed"))
     }
 
     func testAConfirmedDeletionIsReadJustBeforeAndJustAfterDeleting() async throws {
@@ -536,6 +539,47 @@ final class CleanupSafetyTests: XCTestCase {
         let result = await executor(tools).perform(dockerImagesStep([Target("app:1", fingerprint: "sha256:a"), Target("app:2", fingerprint: "sha256:b")]), previewTime: .now)
         XCTAssertTrue(result.outcome.isDone)
         XCTAssertTrue(tools.calls.contains("docker --context c image rm --no-prune app:1 app:2"), "\(tools.calls)")
+    }
+
+    /// Runs a step removing `targets`, while usage across all of the engine's images falls
+    /// from 8 GB to 7 GB whatever the removal does.
+    func removeImages(_ targets: [Target], rm: @escaping (String) throws -> ToolOutput?) async -> RunRecord {
+        var usage = ["8GB", "7GB"]
+        let tools = FakeTools([
+            { $0.contains(" info ") ? ToolOutput(status: 0, stdout: "ENGINE1\n") : nil },
+            // Each ref still names the image the scan saw: here, the ref itself.
+            { $0.contains("image inspect") ? ToolOutput(status: 0, stdout: $0.split(separator: " ").dropFirst(7).joined(separator: "\n")) : nil },
+            { $0.contains("system df") ? ToolOutput(status: 0, stdout: #"{"Type":"Images","Size":"\#(usage.removeFirst())"}"#) : nil },
+            { $0.contains("image rm") ? try rm($0) : nil },
+        ])
+        return await executor(tools).run(plan([dockerImagesStep(targets)]), stop: StopSignal())
+    }
+
+    func testAFailedRemovalStaysFailedThoughEngineUsageFell() async {
+        let images = [Target("app:1", fingerprint: "app:1"), Target("app:2", fingerprint: "app:2")]
+        let inUse = ToolOutput(status: 1, stdout: "", stderr: "Image is in use")
+        let neverStarted = await removeImages(images) { _ in throw ShellError.toolNotFound("docker") }
+        XCTAssertEqual(neverStarted.steps[0].outcome, .failed(error: "docker isn't installed or couldn't be found."), "no removals implied")
+        XCTAssertEqual(neverStarted.steps[0].executed, [])
+        let refused = await removeImages(images) { _ in inUse }
+        XCTAssertEqual(refused.steps[0].outcome, .failedWithPossibleRemovals("Image is in use"))
+        XCTAssertEqual(refused.steps[0].executed, ["docker --context c image rm --no-prune app:1 app:2   [failed: Image is in use]"])
+        let refusedOne = await removeImages([images[0]]) { _ in inUse }
+        XCTAssertEqual(refusedOne.steps[0].outcome, .failed(error: "Image is in use"))
+        for run in [neverStarted, refused, refusedOne] {
+            XCTAssertEqual(run.summary.columns.map(\.amount), ["Failed · effect unknown"])
+            XCTAssertEqual(CleanupState(runs: [run], after: .distantPast), CleanupState(), "not marked cleaned")
+        }
+
+        // Success, or a failure after an earlier batch succeeded, keeps the measurement.
+        let done = await removeImages(images) { _ in nil }
+        XCTAssertEqual(done.steps[0].outcome, .done(measured: 1_000_000_000))
+        XCTAssertEqual(CleanupState(runs: [done], after: .distantPast).cleaned.keys.sorted(), ["o/test"])
+        let many = (0...500).map { Target("i\($0)", fingerprint: "i\($0)") }
+        let partial = await removeImages(many) { $0.hasSuffix(" i500") ? inUse : nil }
+        XCTAssertEqual(partial.steps[0].outcome, .partial(measured: 1_000_000_000, problems: ["Batch 2 of 2: Image is in use"]))
+        XCTAssertEqual(partial.summary.columns.map(\.amount), ["1.0 GB reduction"])
+        XCTAssertEqual(CleanupState(runs: [partial], after: .distantPast).partlyCleaned.keys.sorted(), ["o/test"])
     }
 
     func testImageRefsCarryTheirImageID() {
@@ -886,6 +930,29 @@ final class CleanupSafetyTests: XCTestCase {
                 return ToolOutput(status: 0, stdout: "")
             },
         ])
+    }
+
+    func testAFailedClearStaysFailedThoughTheFolderShrank() async throws {
+        let cases: [(fail: () throws -> ToolOutput, outcome: StepOutcome, executed: [String])] = [
+            ({ throw ShellError.toolNotFound("go") }, .failed(error: "go isn't installed or couldn't be found."), []),
+            ({ ToolOutput(status: 1, stdout: "", stderr: "boom") }, .failed(error: "boom"), ["go clean -cache   [failed: boom]"]),
+        ]
+        for c in cases {
+            let folder = try cacheFolder()
+            let tools = FakeTools([
+                { $0 == "go env GOCACHE" ? ToolOutput(status: 0, stdout: folder.path + "\n") : nil },
+                { line in
+                    guard line == "go clean -cache" else { return nil }
+                    try FileManager.default.removeItem(at: folder.appending(path: "a"))   // the folder shrinks either way
+                    return try c.fail()
+                },
+            ])
+            let run = await executor(tools).run(plan([try cacheStep(folder)]), stop: StopSignal())
+            XCTAssertEqual(run.steps[0].outcome, c.outcome)
+            XCTAssertEqual(run.steps[0].executed, c.executed)
+            XCTAssertEqual(run.summary.columns.map(\.amount), ["Failed · effect unknown"])
+            XCTAssertEqual(CleanupState(runs: [run], after: .distantPast), CleanupState())
+        }
     }
 
     func testAFileAddedAfterThePreviewSkipsTheClear() async throws {

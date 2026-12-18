@@ -482,7 +482,7 @@ struct TrashDeletionView: View {
                 .font(.caption)
             }
             if !deletion.refused.isEmpty {
-                Text("The app couldn't verify or delete \(plural(deletion.refused.count, "item")). \(deletion.refused.count == 1 ? "It stays" : "They stay") on this record.")
+                Text("The app couldn't verify or finish deleting \(plural(deletion.refused.count, "item")). \(deletion.refused.count == 1 ? "It stays" : "They stay") on this record.")
                     .font(.caption).foregroundStyle(Color.warningText).fixedSize(horizontal: false, vertical: true)
                 PathList(lines: deletion.refused, maxHeight: 100)
             }

@@ -286,7 +286,7 @@ struct TargetList: View {
             let filtered = filter.isEmpty ? nil : targets.indices.filter { targets[$0].id.localizedCaseInsensitiveContains(filter) }
             let count = filtered?.count ?? targets.count
             let limit = showAll ? count : 300
-            let shown = filtered?.prefix(limit) ?? ArraySlice(targets.indices.prefix(limit))
+            let shown = (0..<min(limit, count)).lazy.map { filtered?[$0] ?? $0 }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 1) {
                     ForEach(shown, id: \.self) { i in

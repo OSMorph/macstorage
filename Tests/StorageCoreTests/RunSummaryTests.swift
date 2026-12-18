@@ -136,31 +136,35 @@ final class RunSummaryTests: XCTestCase {
         XCTAssertEqual(failed.freeSpace?.change, 1_700_000_000)
         XCTAssertEqual(failed.steps.map(\.outcomeLabel), ["Done", "Failed", "Not run", "Not run", "Not run", "Not run", "Not run"])
         XCTAssertEqual(failed.summary.columns.map(\.amount), ["1.8 GB reduction", "No steps ran", "No steps ran"])
-        XCTAssertTrue(Receipt.text(failed).contains("after the scan\nThe tool may have removed some targets before it failed."))
+        guard case .failed(let error)? = failed.steps.first(where: { $0.step.item.kind == .nixDeadPaths })?.outcome else {
+            return XCTFail("Expected the Nix step to fail")
+        }
+        XCTAssertTrue(error.contains("after the scan\nThe tool may have removed some targets before it failed."))
+        XCTAssertTrue(Receipt.text(failed).contains("after the scan\n  The tool may have removed some targets before it failed."))
         XCTAssertTrue(failed.trashed.isEmpty)
         XCTAssertTrue(Demo.exampleRun(.partialReceipt).isCompact)
     }
 
     func testFreeSpaceWordingKeepsEachReadingInItsPlace() {
-        let cases: [(FreeSpace, String, String?, Bool)] = [
-            (FreeSpace(before: 511_800_000_000, after: 546_900_000_000), "Free space on your Mac rose by 35.1 GB", "512 GB before · 547 GB after", true),
-            (FreeSpace(before: 27 * gb, after: 24 * gb), "Free space on your Mac fell by 3.0 GB", "27.0 GB before · 24.0 GB after", true),
-            (FreeSpace(before: 24 * gb, after: 24 * gb), "Free space on your Mac was unchanged", "24.0 GB before · 24.0 GB after", true),
-            (FreeSpace(before: 24 * gb, after: 24 * gb + 1_000_000), "Free space on your Mac rose by 1 MB", "24.0 GB before · 24.0 GB after", true),
-            (FreeSpace(before: 0, after: gb), "Free space on your Mac rose by 1.0 GB", "0 bytes before · 1.0 GB after", true),
-            (FreeSpace(before: 24 * gb, after: nil), "Free space change wasn't measured", "24.0 GB before · not measured after", false),
-            (FreeSpace(before: nil, after: 27 * gb), "Free space change wasn't measured", "not measured before · 27.0 GB after", false),
-            (FreeSpace(before: -1, after: 27 * gb), "Free space change wasn't measured", "not measured before · 27.0 GB after", false),
-            (FreeSpace(before: 24 * gb, after: -1), "Free space change wasn't measured", "24.0 GB before · not measured after", false),
-            (FreeSpace(before: 0, after: 0), "Free space on your Mac was unchanged", "0 bytes before · 0 bytes after", true),
-            (FreeSpace(before: nil, after: nil), "Free space change wasn't measured", nil, false),
+        let cases: [(FreeSpace, String, String?, explained: Bool, finished: Bool)] = [
+            (FreeSpace(before: 511_800_000_000, after: 546_900_000_000), "Free space on your Mac rose by 35.1 GB", "512 GB before · 547 GB after", true, true),
+            (FreeSpace(before: 27 * gb, after: 24 * gb), "Free space on your Mac fell by 3.0 GB", "27.0 GB before · 24.0 GB after", true, true),
+            (FreeSpace(before: 24 * gb, after: 24 * gb), "Free space on your Mac was unchanged", "24.0 GB before · 24.0 GB after", true, true),
+            (FreeSpace(before: 24 * gb, after: 24 * gb + 1_000_000), "Free space on your Mac rose by 1 MB", "24.0 GB before · 24.0 GB after", true, true),
+            (FreeSpace(before: 0, after: gb), "Free space on your Mac rose by 1.0 GB", "0 bytes before · 1.0 GB after", true, true),
+            (FreeSpace(before: 24 * gb, after: nil), "Free space change wasn't measured", "24.0 GB before · not measured after", false, false),
+            (FreeSpace(before: nil, after: 27 * gb), "Free space change wasn't measured", "not measured before · 27.0 GB after", false, true),
+            (FreeSpace(before: -1, after: 27 * gb), "Free space change wasn't measured", "not measured before · 27.0 GB after", false, true),
+            (FreeSpace(before: 24 * gb, after: -1), "Free space change wasn't measured", "24.0 GB before · not measured after", false, false),
+            (FreeSpace(before: 0, after: 0), "Free space on your Mac was unchanged", "0 bytes before · 0 bytes after", true, true),
+            (FreeSpace(before: nil, after: nil), "Free space change wasn't measured", nil, false, false),
         ]
-        for (f, headline, readings, explained) in cases {
+        for (f, headline, readings, explained, finished) in cases {
             var run = exampleRun()
             run.freeSpace = f
             XCTAssertEqual(f.headline, headline)
             XCTAssertEqual(f.readingsText, readings)
-            XCTAssertEqual(Receipt.text(run).contains(" · finished "), (f.after ?? -1) >= 0)
+            XCTAssertEqual(Receipt.text(run).contains(" · finished "), finished)
             XCTAssertEqual(run.summary.freeSpaceCaveat, explained ? caveat : nil, "every measured change is explained, whatever its size: \(headline)")
             XCTAssertEqual(run.summary.columns, exampleRun().summary.columns, "free space never changes a destination's figures")
         }

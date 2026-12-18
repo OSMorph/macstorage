@@ -89,7 +89,7 @@ public enum StepOutcome: Codable, Equatable, Sendable {
     case notRun(reason: String)
     case failed(error: String)
 
-    /// Keep the tool's own diagnostic separate from the app's advice.
+    /// Start the app's advice on a new line after the tool's diagnostic.
     public static func failedWithPossibleRemovals(_ diagnostic: String) -> Self {
         .failed(error: diagnostic + "\nThe tool may have removed some targets before it failed. Scan again to see what's left.")
     }
@@ -196,7 +196,7 @@ public struct FreeSpace: Codable, Equatable, Sendable {
     }
 
     /// A negative reading isn't one.
-    private static func reading(_ bytes: Int64?) -> Int64? { bytes.flatMap { $0 >= 0 ? $0 : nil } }
+    fileprivate static func reading(_ bytes: Int64?) -> Int64? { bytes.flatMap { $0 >= 0 ? $0 : nil } }
 }
 
 /// The single record of a cleanup run. Results, the receipt and History all read it.
@@ -312,8 +312,7 @@ public struct RunRecord: Codable, Equatable, Identifiable, Sendable {
 
     /// Without an end reading, `finished` may only be a journal checkpoint.
     public var endReadingDate: Date? {
-        guard let after = freeSpace?.after, after >= 0 else { return nil }
-        return finished
+        FreeSpace.reading(freeSpace?.after) == nil ? nil : finished
     }
 
     public init(id: UUID = UUID(), started: Date, finished: Date, steps: [StepResult], trashDeletions: [TrashDeletion] = [], freeSpace: FreeSpace? = nil) {
@@ -484,7 +483,7 @@ public enum Receipt {
             case .done: break
             case .partial(_, let problems): lines += problems.map { "  Problem: \($0)" }
             case .skipped(let why), .notRun(let why): lines.append("  " + why)
-            case .failed(let error): lines.append("  Error: " + error)
+            case .failed(let error): lines.append("  Error: " + error.replacingOccurrences(of: "\n", with: "\n  "))
             }
             if !r.executed.isEmpty {
                 lines.append("  Commands run:")

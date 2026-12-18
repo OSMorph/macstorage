@@ -78,9 +78,10 @@ public struct LanguageCachesProvider: Provider {
     }
 
     private typealias MeasuredCache = (fact: Fact, identity: FileIdentity)
+    private typealias CacheResult = (MeasuredCache?, CoverageEntry?)
 
     /// Returns the fact, or a coverage entry when the tool is installed but didn't answer.
-    private func cache(_ ctx: ScanContext, _ kind: ItemKind) async -> (MeasuredCache?, CoverageEntry?) {
+    private func cache(_ ctx: ScanContext, _ kind: ItemKind) async -> CacheResult {
         guard let (tool, args) = kind == .pnpmStore ? ("pnpm", ["store", "path"]) : Self.cacheQuery(kind) else { return (nil, nil) }
         let area = kind == .pnpmStore ? "pnpm store" : "\(tool) cache"
         guard let answer = await ctx.output(tool, args) else {
@@ -134,13 +135,16 @@ public struct LanguageCachesProvider: Provider {
     }
 
     public func scan(_ ctx: ScanContext) async -> ProviderResult {
-        async let goMod = cache(ctx, .goModuleCache)
-        async let goBuild = cache(ctx, .goBuildCache)
-        async let npm = cache(ctx, .npmCache)
-        async let uv = cache(ctx, .uvCache)
-        async let pip = cache(ctx, .pipCache)
-        async let pnpm = cache(ctx, .pnpmStore)
-        let asked = [await goMod, await goBuild, await npm, await uv, await pip, await pnpm]
+        // Avoid keeping six async let buffers alive across the folder walks on Swift 6.1.
+        let kinds: [ItemKind] = [.goModuleCache, .goBuildCache, .npmCache, .uvCache, .pipCache, .pnpmStore]
+        let asked = await withTaskGroup(of: (Int, CacheResult).self) { group in
+            for (index, kind) in kinds.enumerated() {
+                group.addTask { (index, await self.cache(ctx, kind)) }
+            }
+            var results = [CacheResult](repeating: (nil, nil), count: kinds.count)
+            for await (index, result) in group { results[index] = result }
+            return results
+        }
         var failures = asked.compactMap(\.1)
         let settings = (ctx.tools as? Shell)?.tools.cacheSettings ?? [:]
         let cargo = settings["CARGO_HOME"] ?? "~/.cargo", rustup = settings["RUSTUP_HOME"] ?? "~/.rustup", gradle = settings["GRADLE_USER_HOME"] ?? "~/.gradle"

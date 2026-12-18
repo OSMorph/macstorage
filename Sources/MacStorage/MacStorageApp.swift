@@ -109,27 +109,16 @@ struct MainContent: View {
     static let defaultSize = CGSize(width: 1280, height: 860)
     static let minimumSize = CGSize(width: 1040, height: 700)
     let slot: ModelSlot
+    @State private var insets = EdgeInsets()
 
     var body: some View {
         RootView(model: slot.model)
             .id(ObjectIdentifier(slot.model))
-            .background(WindowMinimum(size: Self.minimumSize))
-    }
-}
-
-/// Sets the minimum on the window itself. A SwiftUI minimum applies below the toolbar, which
-/// the content view spans, so it would make the window taller than `size`.
-private struct WindowMinimum: NSViewRepresentable {
-    let size: CGSize
-    func makeNSView(context: Context) -> Setter { Setter(size) }
-    func updateNSView(_ view: Setter, context: Context) {}
-
-    final class Setter: NSView {
-        let size: CGSize
-        init(_ size: CGSize) { self.size = size; super.init(frame: .zero) }
-        required init?(coder: NSCoder) { nil }
-        override func viewDidMoveToWindow() { window?.contentMinSize = size }
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+            // SwiftUI adds the safe area to the frame minimum when it sizes the window.
+            // Subtract the actual insets so the toolbar counts toward the minimum only once.
+            .frame(minWidth: Self.minimumSize.width - insets.leading - insets.trailing,
+                   minHeight: Self.minimumSize.height - insets.top - insets.bottom)
+            .onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { insets = $0 }
     }
 }
 
@@ -262,8 +251,8 @@ struct SnapshotTour {
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         let host = NSHostingView(rootView: MainContent(slot: slot))
-        // MainContent sets the window minimum in both paths.
-        host.sizingOptions = []
+        // Pass MainContent's minimum through to the fallback window.
+        host.sizingOptions = [.minSize]
         window.contentView = host
         window.makeKeyAndOrderFront(nil)
         return window

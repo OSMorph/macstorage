@@ -70,9 +70,10 @@ jobs:
           checker="$RUNNER_TEMP/check-snapshots"
           swiftc -O scripts/check-snapshots.swift -o "$checker"
           rm -rf screenshots
+          # Put flags last so AppKit doesn't treat the output path as a document to open.
           for appearance in light dark; do
             mkdir -p "screenshots/$appearance"
-            "$app" --demo --snapshots "$PWD/screenshots/$appearance" --appearance "$appearance"
+            "$app" --snapshots "$PWD/screenshots/$appearance" --appearance "$appearance" --demo
             "$checker" "screenshots/$appearance" "$appearance" "$states"
           done
           # Negative checks work on copies outside the uploaded folder. refuses <log> <text> <command...>
@@ -85,7 +86,7 @@ jobs:
           neg="$RUNNER_TEMP/negative"
           rm -rf "$neg" && mkdir -p "$neg/sheet"
           # The tour must fail, and save nothing in place of the sheet, when a sheet it asks for isn't attached.
-          refuses "$neg/sheet.log" "missing attached sheet" "$app" --demo --snapshots "$neg/sheet" --appearance light --check-missing-sheet
+          refuses "$neg/sheet.log" "missing attached sheet" "$app" --snapshots "$neg/sheet" --appearance light --check-missing-sheet --demo
           if [ -n "$(ls -A "$neg/sheet")" ]; then ls -lA "$neg/sheet"; echo "::error::The tour saved images without its sheet"; exit 1; fi
           # Some versions of ImageIO accept undefined filters. Either decoder may reject them.
           mkdir "$neg/images"

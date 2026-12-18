@@ -1018,6 +1018,65 @@ final class CleanupSafetyTests: XCTestCase {
         XCTAssertTrue(result.outcome.isDone, "\(result.outcome)")
     }
 
+    func testCacheRefreshAcceptsNewFilesOnlyAtTheExactScannedLocation() async throws {
+        let fm = FileManager.default, folder = home.appending(path: "café")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        try fm.setAttributes([.modificationDate: Demo.scanDate], ofItemAtPath: folder.path)
+        let tools = goTools(folder), ctx = ScanContext(tools: tools, home: home.path, fullDiskAccess: false)
+        let scan = await LanguageCachesProvider().scan(ctx)
+        var item = try XCTUnwrap(scan.owners.first?.items.first)
+        let resolved = try XCTUnwrap(item.resolvedPath)
+        try Data([1]).write(to: folder.appending(path: "new"))
+        let fresh = try await XCTUnwrapAsync(await LanguageCachesProvider.refreshed(item, ctx))
+        XCTAssertEqual(fresh.targets.map(\.id), [resolved + "/new"])
+        XCTAssertEqual(fresh.id, item.id)
+
+        let composed = resolved.precomposedStringWithCanonicalMapping
+        item.resolvedPath = resolved.utf8.elementsEqual(composed.utf8) ? resolved.decomposedStringWithCanonicalMapping : composed
+        let respelled = await LanguageCachesProvider.refreshed(item, ctx)
+        XCTAssertNil(respelled)
+        item.resolvedPath = resolved
+        item.scopeGuard = nil
+        let unbound = await LanguageCachesProvider.refreshed(item, ctx)
+        XCTAssertNil(unbound)
+        XCTAssertEqual(tools.calls.count, 6)
+    }
+
+    func testRedirectedGoCacheCannotDoubleTheNextPreview() async throws {
+        let fm = FileManager.default, build = try cacheFolder(), link = home.appending(path: "alias")
+        let modules = home.appending(path: "modules")
+        try fm.createDirectory(at: modules, withIntermediateDirectories: false)
+        try Data(repeating: 1, count: 16_384).write(to: modules.appending(path: "module"))
+        try fm.createSymbolicLink(at: link, withDestinationURL: build)
+        let roots = ["go env GOCACHE": link.path, "go env GOMODCACHE": modules.path]
+        let tools = FakeTools([{ roots[$0].map { ToolOutput(status: 0, stdout: $0) } }])
+        let ctx = ScanContext(tools: tools, home: home.path, fullDiskAccess: false)
+        let scan = await LanguageCachesProvider().scan(ctx)
+        let disk = DiskUsage(total: 100, free: 50, purgeable: 0, dataVolumeUsed: nil)
+        var snapshot = Snapshot(date: Demo.scanDate, scanDuration: 0, disk: disk, owners: scan.owners, coverage: scan.coverage)
+        let preview = CleanupPlan(snapshot: snapshot, selected: ["go/goBuildCache", "go/goModuleCache"], picks: [:])
+        let step = try XCTUnwrap(preview.steps.first { $0.item.kind == .goBuildCache })
+        let other = try XCTUnwrap(preview.steps.first { $0.item.kind == .goModuleCache })
+        XCTAssertGreaterThan(other.expectedBytes, 0)
+
+        try fm.removeItem(at: link)
+        try fm.createSymbolicLink(at: link, withDestinationURL: modules)
+        let result = await executor(tools).perform(step, previewTime: preview.previewTime)
+        guard case .skipped = result.outcome else { return XCTFail("\(result.outcome)") }
+        let fresh = await LanguageCachesProvider.refreshed(step.item, ctx)
+        XCTAssertNil(fresh)
+        XCTAssertEqual(tools.calls.count, 7, "Only the scan and preflight query tools")
+
+        var selected: Set<String> = [other.id]
+        if let fresh {
+            let index = try XCTUnwrap(snapshot.owners[0].items.firstIndex { $0.id == step.id })
+            snapshot.owners[0].items[index] = fresh
+            selected.insert(fresh.id)
+        }
+        let next = CleanupPlan(snapshot: snapshot, selected: selected, picks: [:])
+        XCTAssertEqual(next.steps.map(\.expectedBytes).reduce(0, +), other.expectedBytes)
+    }
+
     func testAReplacedFolderSkipsTheClear() async throws {
         let folder = try cacheFolder()
         let s = try cacheStep(folder)
@@ -1027,6 +1086,8 @@ final class CleanupSafetyTests: XCTestCase {
         let result = await executor(tools).perform(s, previewTime: .now)
         XCTAssertEqual(result.outcome, .skipped(reason: "The folder was replaced since the scan."))
         XCTAssertFalse(tools.calls.contains("go clean -cache"))
+        let fresh = await LanguageCachesProvider.refreshed(s.item, ScanContext(tools: tools, home: home.path, fullDiskAccess: false))
+        XCTAssertNil(fresh)
     }
 
     func testAnUnchangedFolderIsClearedAndMeasured() async throws {

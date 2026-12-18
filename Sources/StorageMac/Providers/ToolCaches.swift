@@ -92,9 +92,13 @@ public struct LanguageCachesProvider: Provider {
         return (await Self.cacheFact(kind, reported, ctx.walk()), nil)
     }
 
-    private static func cacheFact(_ kind: ItemKind, _ reported: String, _ options: WalkOptions) async -> MeasuredCache? {
+    private static func cacheFact(_ kind: ItemKind, _ reported: String, _ options: WalkOptions, refreshing item: Item? = nil) async -> MeasuredCache? {
         await offload {
             guard let folder = CacheFolder(reported, options) else { return nil }
+            if let item {
+                guard case .folder(let scanned)? = item.scopeGuard, folder.identity.isSameObject(as: scanned) else { return nil }
+                if let resolved = item.resolvedPath, !resolved.utf8.elementsEqual(folder.resolved.utf8) { return nil }
+            }
             if kind == .pnpmStore {
                 // pnpm alone decides what to prune. Don't make a manifest or a cleanup guard.
                 let size = FileSizes.measure(folder.resolved, options)
@@ -184,13 +188,12 @@ public struct LanguageCachesProvider: Provider {
 }
 
 extension LanguageCachesProvider {
-    /// A folder-clearing item listed again, for when the tool used its cache after the
-    /// preview (a build or install adds files, and the step is then skipped). nil when the
-    /// folder is gone or the list is incomplete.
+    /// Relist new cache contents after a skipped step. A different folder requires
+    /// a full scan because another cache may already claim it.
     public static func refreshed(_ item: Item, _ ctx: ScanContext) async -> Item? {
         guard case .clearFolder(_, let root, .mac) = item.action, cacheQuery(item.kind) != nil,
               clearedSubfolder[item.kind].map({ root.hasSuffix("/" + $0) }) ?? true,
-              let fact = await cacheFact(item.kind, root, ctx.walk())?.fact, fact.targetsComplete else { return nil }
+              let fact = await cacheFact(item.kind, root, ctx.walk(), refreshing: item)?.fact, fact.targetsComplete else { return nil }
         var fresh = Rules.item(fact)
         fresh.id = item.id
         return fresh

@@ -110,7 +110,7 @@ struct Tile<Title: View>: View {
         VStack(alignment: .leading, spacing: 4) {
             title
             HStack(alignment: .firstTextBaseline, spacing: 4) {
-                Text(value).font(.title2.weight(.semibold)).monospacedDigit()
+                Text(value).font(.title2.weight(.semibold)).monospacedDigit().layoutPriority(1)
                 Text(unit).foregroundStyle(.secondary)
             }
             if let secondary { Text(secondary).font(.callout.weight(.medium)).monospacedDigit() }

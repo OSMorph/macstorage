@@ -629,21 +629,29 @@ struct CoverageView: View {
 
     var body: some View {
         if let s = model.snapshot {
-            // A list, not a table: details wrap instead of being cut off.
-            List(s.coverage) { c in
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    status(c.status).frame(width: 120, alignment: .leading)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(c.area).fontWeight(.medium)
-                        Text(c.detail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        if c.status == .noAccess, !model.fullDiskAccess {
-                            Button("Open Privacy & Security…", action: FullDiskAccess.openSettings).buttonStyle(.link)
+            VStack(alignment: .trailing, spacing: 0) {
+                // A list, not a table: details wrap instead of being cut off.
+                List(s.coverage) { c in
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        status(c.status).frame(width: 120, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(c.area).fontWeight(.medium)
+                            Text(c.detail).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            if c.status == .noAccess, !model.fullDiskAccess {
+                                Button("Open Privacy & Security…", action: FullDiskAccess.openSettings).buttonStyle(.link)
+                            }
                         }
+                        Spacer()
+                        Text(c.seconds.map { String(format: "%.1f s", $0) } ?? "").monospacedDigit().foregroundStyle(.secondary)
                     }
-                    Spacer()
-                    Text(c.seconds.map { String(format: "%.1f s", $0) } ?? "").monospacedDigit().foregroundStyle(.secondary)
+                    .padding(.vertical, 2)
                 }
-                .padding(.vertical, 2)
+                Divider()
+                Button("Export diagnostics…", action: model.openDiagnostics)
+                    .disabled(!model.canOpenDiagnostics)
+                    .fixedSize()
+                    .snapshotMarker("diagnostics-button")
+                    .padding(12)
             }
         }
     }

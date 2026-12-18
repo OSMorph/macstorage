@@ -1,12 +1,6 @@
 import Foundation
 
-/// Used for "Export diagnostics": replaces anything that could identify a person, employer, machine or project
-/// with stable placeholders (`dir-3`, `image-1`, `USER`, ...), while keeping the
-/// shape of the text so it is still useful as a test fixture.
-///
-/// The same original always maps to the same placeholder within one Scrubber,
-/// so relationships in the report (two paths in the same folder, an image used
-/// by a container) survive anonymization.
+/// Legacy best-effort text scrubbing. Diagnostics uses only the separate, allowlisted helpers below.
 public final class Scrubber {
     public let home: String
     public let userName: String
@@ -292,4 +286,95 @@ public final class Scrubber {
         "docker", "ollama", "models", "blobs", "manifests", "projects", "src", "code", "work", "dev", "repos",
         "workspace", "workspaces", "github", "gitlab", "backups",
     ])
+}
+
+// MARK: - Diagnostics
+
+extension Scrubber {
+    /// Only ordinal placeholders leave this session. Process-seeded lookup keys avoid
+    /// retaining names, store hashes or slices backed by the original tool output.
+    struct NixAliases: Sendable {
+        private var hashes: [Int: Int] = [:]
+        private var packages: [Int: Int] = [:]
+        static let pathBytes = 45...255 // /nix/store/, 32 hash characters, a dash and 1...211 name bytes
+        private static let alphabet = Set("0123456789abcdfghijklmnpqrsvwxyz".utf8)
+        private static let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-._?=".utf8)
+
+        static func components(_ path: String) -> (Substring, Substring)? {
+            guard pathBytes.contains(path.utf8.count), path.hasPrefix("/nix/store/") else { return nil }
+            let stem = path.dropFirst("/nix/store/".count)
+            let hash = stem.prefix(32), suffix = stem.dropFirst(32)
+            guard hash.utf8.count == 32, hash.utf8.allSatisfy(alphabet.contains), suffix.first == "-" else { return nil }
+            let name = suffix.dropFirst()
+            guard !name.isEmpty, name.first != ".", name.utf8.allSatisfy(allowed.contains) else { return nil }
+            return (hash, name)
+        }
+
+        mutating func replace(_ parts: (Substring, Substring), fitting limit: Int) -> String? {
+            let (hash, name) = parts
+            let hashKey = hash.hashValue, nameKey = name.hashValue
+            let number = hashes[hashKey] ?? hashes.count + 1
+            let package = packages[nameKey] ?? packages.count + 1
+            let synthetic = String(number)
+            let alias = "/nix/store/" + String(repeating: "x", count: 32 - synthetic.count) + synthetic + "-package-\(package)"
+            guard alias.utf8.count <= limit else { return nil }
+            hashes[hashKey] = number
+            packages[nameKey] = package
+            return alias
+        }
+    }
+
+    /// Traverse shared prefixes once at each start, including starts inside previous matches.
+    static func hideExtraWords(_ input: String, in text: String) -> (text: String, count: Int)? {
+        struct Prefix {
+            var next: [Unicode.Scalar: Int] = [:]
+            var matches = false
+        }
+        var folds: [Unicode.Scalar: [Unicode.Scalar]] = [:]
+        func folded(_ scalar: Unicode.Scalar) -> [Unicode.Scalar] {
+            if let cached = folds[scalar] { return cached }
+            let letters = Array(String(scalar).folding(options: .caseInsensitive, locale: nil).unicodeScalars)
+            folds[scalar] = letters
+            return letters
+        }
+
+        var prefixes = [Prefix()]
+        for item in input.split(separator: ",") {
+            let word = item.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+            guard !word.isEmpty else { continue }
+            var node = 0
+            for letter in word.unicodeScalars.flatMap(folded) {
+                let next = prefixes[node].next[letter] ?? prefixes.count
+                if next == prefixes.count {
+                    prefixes[node].next[letter] = next
+                    prefixes.append(Prefix())
+                }
+                node = next
+            }
+            prefixes[node].matches = true
+        }
+        guard prefixes.count > 1 else { return (text, 0) }
+
+        let source = text.precomposedStringWithCanonicalMapping.unicodeScalars
+        var result = "", last = source.startIndex, count = 0
+        for start in source.indices {
+            var end = start, node = 0
+            search: while end < source.endIndex {
+                // A single scalar can expand (ß → ss). Match only at original boundaries.
+                for letter in folded(source[end]) {
+                    guard let next = prefixes[node].next[letter] else { break search }
+                    node = next
+                }
+                source.formIndex(after: &end)
+                guard prefixes[node].matches else { continue }
+                if start >= last {
+                    result += String(source[last..<start]) + "*"
+                    count += 1
+                }
+                last = max(last, end)
+            }
+        }
+        result += String(source[last...])
+        return (result, count)
+    }
 }

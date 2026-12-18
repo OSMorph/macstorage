@@ -17,6 +17,20 @@ public enum Demo {
 
     public static let scanDate = Date(timeIntervalSince1970: 1_795_000_000)
 
+    /// A short sample for the review sheet. The size rows follow the dead paths in order.
+    public static func diagnostics() -> Diagnostics.Session {
+        let paths = ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-sample-tools-1.0",
+                     "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-sample-library-2.0"]
+        var session = Diagnostics.Session()
+        session.record("nix-store", ["--gc", "--print-dead"], status: .exit(0), elapsed: .seconds(12),
+                       stdout: paths.joined(separator: "\n") + "\n")
+        session.record("nix-store", ["-q", "--size"] + paths, status: .exit(0), elapsed: .seconds(4),
+                       stdout: "12582912\n4194304\n")
+        session.record("go", ["env", "GOCACHE"], status: .exit(0), elapsed: .milliseconds(18),
+                       stdout: "/Users/USER/Library/Caches/go-build\n")
+        return session
+    }
+
     public static func snapshot() -> Snapshot {
         func owner(_ id: String, _ name: String, _ kind: OwnerKind, _ location: String, note: String? = nil, ownVolume: Bool = false,
                    hostBytes: Int64? = nil, _ facts: [Fact]) -> Owner {

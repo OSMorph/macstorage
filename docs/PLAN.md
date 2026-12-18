@@ -1,6 +1,6 @@
 # macstorage: plan
 
-Status: **M0 done. M1 (UI/UX design) settled over five review rounds. A first implementation of M2–M5 is tagged as 0.1.0 to 0.1.2. R1, cleanup receipts with free-space readings (proposed 0.2.0), passed CI on Linux and macOS. R2, caches that grew back, is in progress. Neither has been released.** Checking the app on a managed (MDM) Mac is still deferred. Personal project, shared publicly with no support commitment (see "Repository").
+**Status.** M0 is done. M1 (UI/UX design) settled over five review rounds. Versions 0.1.0 to 0.1.2 cover the first implementation of M2–M5. **R1 (cleanup receipts with free-space readings) and R2 (caches that grew back) passed CI on Linux and macOS. R3 (reviewed diagnostics export) is in progress. None of the three has been released.** Checks on a managed (MDM) Mac are still open. Personal project, shared publicly with no support commitment (see "Repository").
 
 ## Goal
 
@@ -156,7 +156,7 @@ Built so far:
 - **Charts** of space used per scan, for the whole disk or one owner.
 - **Days until full**, from the trend over the last five scans, once they span four weeks and usage is growing.
 
-**Caches that grew back (R2, in progress).** History checks the Go build cache, Go module cache, npm cache (only the `_cacache` subfolder), uv cache and pip cache separately. An owner's total can't tell which cache grew. Go's build cache could grow by exactly as much as its module cache shrank.
+**Caches that grew back (R2).** History checks the Go build cache, Go module cache, npm cache (only the `_cacache` subfolder), uv cache and pip cache separately. An owner's total can't tell which cache grew. Go's build cache could grow by exactly as much as its module cache shrank.
 
 The scan checks these five caches and the pnpm store for shared folders. If two or more point to the same physical folder, even through different paths, the scan leaves all affected entries out of owner totals and cleanup. Nesting alone doesn't trigger this check. **Scan coverage → Shared cache folders** explains why the entries were skipped.
 
@@ -229,9 +229,9 @@ Result: an updated plan with the paths, commands and distribution option confirm
 
 **R1. Cleanup receipts with free-space readings (proposed 0.2.0).** All 93 Linux tests and 203 macOS tests passed in CI, including checks for a later Trash deletion with its own readings. Reviewers inspected all 108 demo screenshots (27 states at two window sizes in light and dark mode). The checks caught a missing sheet and missing or unreadable PNGs. The universal app's signature was verified against the project's self-signed certificate and the zip checksum matched. R1 hasn't been notarized or released.
 
-**R2. Caches that grew back (in progress).** `CacheChangeTests` covers the five eligible caches, both growth thresholds and gaps in the readings. Mac tests use temporary folders and simulated tools to check what happens when a cache is emptied, partly cleared, unreadable or replaced. The demo tour now requires 33 states at two window sizes in light and dark mode.
+**R2. Caches that grew back (proposed 0.3.0).** App build 63 (CI run `50401689950` at `25ce0ae`) passed all 111 Linux and 247 macOS tests. `CacheChangeTests` covers the five eligible caches, both thresholds and gaps in readings. Mac tests use temporary folders and simulated tools. Reviewers inspected all 132 demo PNGs (33 states at two window sizes in light and dark mode) and verified the ZIP checksum. Both signatures in the universal app (arm64 and x86_64) matched the project's self-signed certificate. Gatekeeper rejected the unnotarized build as expected.
 
-**Proposed after R2.** R3 adds a reviewed diagnostics export, R4 shows direct Nix roots and R5 adds "Since the last scan".
+**R3. Export diagnostics (in progress).** Scan coverage opens a [report for review](#development-without-a-mac-at-hand). `DiagnosticsTests` covers sample parsing, omissions, limits and edits. `RecordingToolsTests` checks that the scan gets the original tool results and that late replies and cleanup calls stay out of the report. Hosted CI and artifact review are pending.
 
 **Evidence sources.** The M0 report records observations on one unmanaged Mac. Demo screenshots show the interface with sample data. Installation, permissions and cleanup with real tools need separate checks.
 
@@ -242,8 +242,11 @@ Result: an updated plan with the paths, commands and distribution option confirm
 - Free-space readings: how much APFS accounting delays, VM trimming and other writers move them, and when Finder finishes a Trash deletion.
 - Real cleanup effects for each tool, and how each engine's VM disk file responds to pruning.
 - How cache readings change when a tool moves, recreates or only partly clears a folder, a build runs during cleanup or APFS clones share space. Growth can reflect useful work. Folder sizes alone can't tell which files came back.
+- Diagnostics with different tool versions and large scans under memory pressure. The native save dialog and managed Mac restrictions still need testing, as do keyboard navigation, focus, VoiceOver and responsiveness.
 
 **Later**
+- R4 proposes an on-demand lookup of direct Nix roots. R5 proposes "Since the last scan" and changes to how History handles missing owners.
+- Keep unfamiliar diagnostic output out of reports until we can describe which fields are safe to include.
 - Background scans (login item or LaunchAgent), low-space notifications, menu-bar extra showing free space and the biggest recent growth.
 - Local snapshot inventory (proposed above), once non-admin coverage is known.
 - Deferred: VM disk file readings per engine, exclusive Nix closure sizes and container image graphs. Not planned: attributing a free-space change to individual steps or bytes.
@@ -251,9 +254,16 @@ Result: an updated plan with the paths, commands and distribution option confirm
 ## Development without a Mac at hand
 
 - Most of the logic (parsers, rules, math, diffing, planning, anonymizing) is pure Swift, built and tested on Linux, using synthetic fixtures.
-- macOS CI runners compile the full app and run all tests on every push.
+- macOS CI runners compile the full app and run all tests on code changes.
 - To try a change on a Mac: push a `v*` tag (or `probe-v*` in M0), wait for the release job, download the zip from GitHub Releases, move the app to `/Applications`, remove the quarantine mark (option A only), and open it. No Xcode needed on the Mac. Builds from any branch are also downloadable from the CI run's artifacts, signed the same way.
-- Problems that only show up on a real Mac are to come back as an anonymized "Export diagnostics" report from the app, reviewed before a minimal excerpt becomes a test fixture. The app has no such export yet (planned, R3). Only the M0 probe has one.
+
+**Review a scan report (R3, in progress).** After a scan finishes, open **Scan coverage → Export diagnostics…**. The **Diagnostics report** uses checks the scan already ran. Opening it runs no commands and sends nothing.
+
+1. Read the preview and check the replacement and omission counts. Enter any **Extra words to hide (comma-separated)** and review the updated text.
+2. **Copy** puts the preview text on the clipboard. **Save report…** writes the same text to a UTF-8 file you choose. Both buttons are disabled while the preview updates or if it can't be generated.
+3. Cancel the save to return to the preview without writing a file. If writing fails, you can choose another location. **Close** exits the review without copying or saving.
+
+Diagnostics stay in memory for the current scan only. Starting another scan, replacing the scan results or quitting the app discards them. A stopped scan or a scan restored from disk has no report. Choose **Scan again** and let it finish. Diagnostics are optional and never go into History.
 
 ## Repository
 
@@ -266,8 +276,15 @@ Nothing in the repository, its CI logs or its releases should identify the perso
 
 - Commits use the GitHub no-reply address of the repository owner, with UTC timestamps.
 - The signing certificate has a generic name (`macstorage self-signed`).
-- Reports from a real Mac (so far only the M0 probe's) are anonymized inside the app before they're shown or saved: home path and username, host and computer names, emails, URLs, IP addresses, UUIDs, volume names, git remotes, container image/container/volume names, and every folder name under the home folder that isn't a well-known tool or system name are replaced with stable placeholders such as `dir-12` or `image-3`. Shapes are kept (for example a dated suffix `dir-4-20261006`), so they're still useful as fixtures. Extra words (an employer's name, say) can be added to the redaction list, and the report is reviewed before it's saved.
-- Raw, unscrubbed output never leaves the Mac and is never committed.
+
+The earlier M0 probe scrubbed names and paths from a broad discovery report. R3 builds a smaller report from selected fields as the app scans. Diagnostics never log or save raw tool output.
+
+- **Check details.** The report shows app and macOS versions, Full Disk Access at scan time, scan status, fixed check names, argument counts, outcomes, timings, timeouts and truncation.
+- **Examples.** Only recognized Nix dead paths and matching size rows from successful, complete calls can appear. The app replaces store hashes and package names consistently within the report and keeps the original byte counts. Other tools contribute check details only.
+- **Omissions.** The report excludes argument values, environment variables, error text, Git output, cache paths, owner names, coverage descriptions, cleanup targets and receipts. Login-shell discovery, rechecks and cleanup run outside the recorder.
+- **Limits.** Samples are capped at 64 KiB per call and the report at 2 MiB per session including check details. Unknown or excess rows are dropped whole. The summary counts omitted checks and omitted output rows for the checks shown.
+
+**Review every excerpt before sharing.** Timings, counts, sizes and the shape of repeated entries can still identify a person, machine or project. Prefer synthetic [test fixtures](../Tests/StorageCoreTests/Fixtures/README.md). For a real example, keep only the smallest excerpt of the reviewed report that reproduces the problem. Check it again for identifying details and document the tool format without naming the source machine. Never commit raw output or a whole report.
 
 ## Open questions
 

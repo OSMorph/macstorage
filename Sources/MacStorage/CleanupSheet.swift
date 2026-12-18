@@ -10,6 +10,7 @@ struct CleanupSheet: View {
             case .preview(let plan): PreviewPhase(model: model, plan: plan)
             case .running(let plan, let current, let outcomes): RunningPhase(model: model, plan: plan, current: current, outcomes: outcomes)
             case .results(let run): ResultsPhase(model: model, run: run)
+            case .diagnostics(let review): DiagnosticsSheet(review: review) { model.sheet = nil }
             case nil: EmptyView()
             }
         }

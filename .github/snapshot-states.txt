@@ -41,3 +41,9 @@ owners-cache-growth
 history-cache-single
 history-cache-pending
 history-cache-unmeasured
+
+# R3 diagnostics review
+sheet-diagnostics
+diagnostics-redacted
+diagnostics-no-scan
+diagnostics-save-error

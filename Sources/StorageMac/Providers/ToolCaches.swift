@@ -146,7 +146,7 @@ public struct LanguageCachesProvider: Provider {
             return results
         }
         var failures = asked.compactMap(\.1)
-        let settings = (ctx.tools as? Shell)?.tools.cacheSettings ?? [:]
+        let settings = ctx.tools.cacheSettings
         let cargo = settings["CARGO_HOME"] ?? "~/.cargo", rustup = settings["RUSTUP_HOME"] ?? "~/.rustup", gradle = settings["GRADLE_USER_HOME"] ?? "~/.gradle"
         let fixed = [
             await folder(ctx, .voltaToolchains, "~/.volta"),

@@ -169,7 +169,7 @@ final class SnapshotMarkerView: NSView {
 /// each, for automated QA. Each shot waits, up to a deadline, until its screen is on display and
 /// the app is in the state it shows. Anything else fails the tour instead of being saved.
 ///
-/// Each pass shows cleanup receipts and cache changes, then walks the sample Mac. Each scenario
+/// Each pass shows receipts, cache changes and diagnostics, then walks the sample Mac. Each scenario
 /// begins with `start()` for a fresh demo model and calls `shot` with the expected surface and state.
 @MainActor
 struct SnapshotTour {
@@ -229,6 +229,7 @@ struct SnapshotTour {
                 if options.checkMissingSheet { try await tour.start(); try await tour.checkMissingSheet() }
                 try await tour.receipts()
                 try await tour.caches()
+                try await tour.diagnostics()
                 try await tour.start()
                 try await tour.walk()
             }
@@ -384,12 +385,57 @@ struct SnapshotTour {
         }
     }
 
+    /// Each review starts from a fresh scan or a restored snapshot with no session.
+    private func diagnostics() async throws {
+        for state in ["sheet-diagnostics", "diagnostics-redacted", "diagnostics-no-scan", "diagnostics-save-error"] {
+            let restored = state == "diagnostics-no-scan", name = state + suffix
+            try await start(restored ? .example : nil)
+            model.section = .coverage
+            model.openDiagnostics()
+            guard case .diagnostics(let review)? = model.sheet else { throw Failure(description: "\(name): review didn't open") }
+            defer { model.sheet = nil }
+            func ready() -> Bool {
+                guard model.section == .coverage, model.sheet == .diagnostics(review), !review.generating, !review.saving,
+                      let content = window.attachedSheet?.contentView else { return false }
+                // The editor's marker alone can't tell whether the selectable preview has updated.
+                let previews = Self.views(NSTextView.self, in: content).filter {
+                    !$0.isEditable && $0.isSelectable && !$0.visibleRect.isEmpty
+                }
+                if restored { return !review.hasSession && review.report == nil && review.saveError == nil && previews.isEmpty }
+                guard review.hasSession, let report = review.report else { return false }
+                return previews.count == 1 && previews.first?.string == report.text
+            }
+            if restored {
+                try await shot(state, .sheet(state), ready)
+                continue
+            }
+
+            _ = try await waitFor(.sheet("diagnostics"), name, settle: .milliseconds(300)) {
+                ready() && review.extraWords.isEmpty && review.saveError == nil
+            }
+            guard let original = review.report, original.text.contains("/nix/store/"), original.text.contains("-package-"),
+                  original.omissionCount == 1 else { throw Failure(description: "\(name): missing sample or omission") }
+            let redact = state == "diagnostics-redacted", failSave = state == "diagnostics-save-error"
+            if redact { review.extraWords = "package" }
+            if failSave { review.save { _ in throw CocoaError(.fileWriteNoPermission) } }
+            try await shot(state, .sheet(state == "sheet-diagnostics" ? "diagnostics" : state)) {
+                guard ready(), let report = review.report, (review.saveError != nil) == failSave,
+                      report.omissionCount == original.omissionCount else { return false }
+                if redact {
+                    return review.extraWords == "package" && report.text != original.text && !report.text.contains("package")
+                        && report.replacementCount > original.replacementCount
+                }
+                return review.extraWords.isEmpty && report.text == original.text && report.replacementCount == original.replacementCount
+            }
+        }
+    }
+
     /// Every section, a stopped first scan, then a cleanup from picks through to History.
     private func walk() async throws {
         for section in AppSection.allCases {
             model.section = section
-            try await shot(section.rawValue, .window(section.rawValue)) {
-                section != .cleanup || model.cacheChanges.isEmpty
+            try await shot(section.rawValue, .window(section.rawValue, also: section == .coverage ? ["diagnostics-button"] : [])) {
+                (section != .cleanup || model.cacheChanges.isEmpty) && (section != .coverage || model.canOpenDiagnostics)
             }
         }
         // What a first scan stopped early looks like: some areas finished, the rest not, and
@@ -440,12 +486,13 @@ struct SnapshotTour {
         try await shot("welcome", .window("welcome")) { model.snapshot == nil }
     }
 
-    /// The cleanup sheet's phase in the model, to check against what the sheet shows.
+    /// The sheet's phase in the model, to check against what the sheet shows.
     private var phase: String? {
         switch model.sheet {
         case .preview?: "preview"
         case .running?: "running"
         case .results?: "results"
+        case .diagnostics?: "diagnostics"
         case nil: nil
         }
     }
@@ -516,7 +563,7 @@ struct SnapshotTour {
         }
         guard host.isVisible, let view = host.contentView else { return fail("missing view") }
         guard view.bounds.size == hostSize else { return fail("the sheet's content is \(view.bounds.size), not \(hostSize)") }
-        let markers = Self.markers(in: view)
+        let markers = Self.views(SnapshotMarkerView.self, in: view)
         let found = Set(markers.map { $0.name })
         let expected: Set<String>, unexpected: Set<String>
         switch surface {
@@ -531,7 +578,7 @@ struct SnapshotTour {
         // A second suggestion on Go modules would have the same marker name.
         guard markers.filter({ Self.cacheMarkers.contains($0.name) }).count <= 1 else { return fail("multiple cache observations showing") }
         // A scroll view can keep an entire offscreen row mounted.
-        for marker in markers where marker.name == "cleanup-preview-button" || Self.cacheMarkers.contains(marker.name) {
+        for marker in markers where marker.name == "cleanup-preview-button" || marker.name == "diagnostics-button" || Self.cacheMarkers.contains(marker.name) {
             guard !marker.bounds.isEmpty, marker.visibleRect.contains(marker.bounds) else { return fail("\(marker.name) isn't fully visible") }
         }
         let match = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
@@ -540,11 +587,11 @@ struct SnapshotTour {
         return .success((view, drawn))
     }
 
-    private static func markers(in view: NSView) -> [SnapshotMarkerView] {
-        var found: [SnapshotMarkerView] = [], views = [view]
+    private static func views<T: NSView>(_ type: T.Type, in view: NSView) -> [T] {
+        var found: [T] = [], views = [view]
         while let v = views.popLast() {
-            if let marker = v as? SnapshotMarkerView, marker.window === view.window, !marker.isHiddenOrHasHiddenAncestor {
-                found.append(marker)
+            if let match = v as? T, match.window === view.window, !match.isHiddenOrHasHiddenAncestor {
+                found.append(match)
             }
             views += v.subviews
         }

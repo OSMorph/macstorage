@@ -30,11 +30,16 @@ enum AppSection: String, CaseIterable, Identifiable {
     }
 }
 
-/// The phases of the cleanup sheet.
+/// The window presents one sheet at a time.
 enum SheetPhase: Equatable {
     case preview(CleanupPlan)
     case running(CleanupPlan, current: Int, outcomes: [StepOutcome?])
     case results(RunRecord)
+    case diagnostics(DiagnosticsReview)
+}
+
+extension DiagnosticsReview: Equatable {
+    nonisolated static func == (lhs: DiagnosticsReview, rhs: DiagnosticsReview) -> Bool { lhs === rhs }
 }
 
 /// Everything the window shows. Every view reads totals from `accounting`, so they agree.
@@ -46,6 +51,7 @@ final class AppModel {
             // Even a refreshed list with the same scan date and owner totals is no longer
             // the saved observation. Only a load or a successful save can establish that.
             scanSource = .live
+            diagnostics = nil
             cacheChanges = []
             refreshPlan()
             // Levels measured for another scan, or during a first scan, don't match this one.
@@ -54,6 +60,8 @@ final class AppModel {
     }
     private enum ScanSource { case saved, unsaved, live }
     @ObservationIgnored private var scanSource = ScanSource.live
+    private typealias ScanDiagnostics = (session: Diagnostics.Session, fullDiskAccess: Bool)
+    @ObservationIgnored private var diagnostics: ScanDiagnostics?
     // A new scan can't rule out an unreadable cleanup attempt. Only recovery can.
     @ObservationIgnored private var incompleteRecovery = false
     private(set) var history = History()
@@ -157,6 +165,7 @@ final class AppModel {
                 load(Demo.exampleSnapshot(), history: Demo.exampleHistory(scenario))
             } else {
                 load(Demo.snapshot(), history: Demo.history())
+                diagnostics = (Demo.diagnostics(), fullDiskAccess)
             }
             loading = false
         } else {
@@ -211,7 +220,7 @@ final class AppModel {
     private func locator() async -> ToolLocator {
         if let tools { return tools }
         let found = await ToolLocator.discover()
-        tools = found
+        if !Task.isCancelled { tools = found }
         return found
     }
 
@@ -231,25 +240,36 @@ final class AppModel {
     /// later scans keep showing the previous one until the new one is done.
     func scan() {
         guard !loading, scanning == nil, !savingScan, sheet == nil, !demo else { return }
+        diagnostics = nil
         refreshAccess()
         let fda = fullDiskAccess, id = UUID(), stop = StopSignal(), firstScan = snapshot == nil || snapshot?.isPartial == true
         scanID = id
         scanStop = stop
         scanning = ScanProgress(finished: [], running: [], total: Scanner.standardProviders.count + 1)
         scanTask = Task {
-            let context = ScanContext(tools: Shell(tools: await locator()), fullDiskAccess: fda, stop: stop)
-            let result = await Scanner().scan(context) { p in
-                Task { @MainActor in
-                    guard self.scanID == id else { return }
-                    self.scanning = p
-                    if firstScan, !p.owners.isEmpty { self.snapshot = p.partialSnapshot() }
+            guard scanID == id else { return }
+            let tools = await locator()
+            guard scanID == id else { return }
+            let recorder = RecordingTools(Shell(tools: tools))
+            let context = ScanContext(tools: recorder, fullDiskAccess: fda, stop: stop)
+            let result = await withTaskCancellationHandler {
+                await Scanner().scan(context) { p in
+                    Task { @MainActor in
+                        guard self.scanID == id else { return }
+                        self.scanning = p
+                        if firstScan, !p.owners.isEmpty { self.snapshot = p.partialSnapshot() }
+                    }
                 }
+            } onCancel: {
+                // A provider may still hold the recorder lock while sanitizing a long response.
+                Task.detached { _ = recorder.finish() }
             }
+            let session = await offload { recorder.finish() }
             guard scanID == id else { return }
             scanID = UUID() // Ignore late progress while the completed scan is being saved.
             scanning = nil
             if result.isPartial { return keepPartial(result) }
-            await save(result)
+            await save(result, diagnostics: session.map { ($0, fda) })
         }
     }
 
@@ -269,7 +289,7 @@ final class AppModel {
         load(partial, history: history, source: .live)
     }
 
-    private func save(_ result: Snapshot, retry: Bool = false) async {
+    private func save(_ result: Snapshot, retry: Bool = false, diagnostics: ScanDiagnostics? = nil) async {
         savingScan = true
         defer { savingScan = false }
         let store = store, unsavedAtStart = Set(unsavedRuns.keys)
@@ -298,6 +318,7 @@ final class AppModel {
             if !retry { load(result, history: history, source: .unsaved) }
             pendingScan = result
         }
+        if !retry { self.diagnostics = diagnostics }
     }
 
     /// The scan whose save failed, for "Try again".
@@ -308,6 +329,17 @@ final class AppModel {
             guard let scan = pendingScan, scanning == nil, !savingScan, sheet == nil else { return }
             await save(scan, retry: true)
         }
+    }
+
+    var canOpenDiagnostics: Bool {
+        !loading && snapshot != nil && scanning == nil && !savingScan && sheet == nil
+    }
+
+    func openDiagnostics() {
+        guard canOpenDiagnostics else { return }
+        sheet = .diagnostics(DiagnosticsReview(session: diagnostics?.session,
+                                               fullDiskAccess: diagnostics?.fullDiskAccess ?? fullDiskAccess,
+                                               incomplete: false))
     }
 
     /// Cleanup only runs from a recent, complete scan: targets from an old one may be stale,
@@ -335,7 +367,7 @@ final class AppModel {
     var cleanupCount: Int { currentPlan?.steps.count ?? 0 }
 
     func openPreview() {
-        guard cleanupBlocked == nil, let plan = makePlan(), !plan.steps.isEmpty else { return }
+        guard sheet == nil, cleanupBlocked == nil, let plan = makePlan(), !plan.steps.isEmpty else { return }
         sheet = .preview(plan)
     }
 

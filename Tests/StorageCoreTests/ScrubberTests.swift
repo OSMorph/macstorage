@@ -134,3 +134,44 @@ final class ScrubberRegressionTests: XCTestCase {
         XCTAssertEqual(s.scrub("/var/folders/cb/cz_abc123/T/x"), "/var/folders/XX/XXXX/T/x")
     }
 }
+
+final class DiagnosticRedactionTests: XCTestCase {
+    func testUnicodeCaseExpansionHidesTheFullMatchInEitherOrder() throws {
+        for words in ["Acces,Acceß", "Acceß,Acces"] {
+            let result = try XCTUnwrap(Scrubber.hideExtraWords(words, in: "Full Disk Access on"))
+            XCTAssertEqual(result.text, "Full Disk * on")
+            XCTAssertEqual(result.count, 1)
+        }
+        for words in ["STRASS,Straße", "Straße,STRASS"] {
+            let result = try XCTUnwrap(Scrubber.hideExtraWords(words, in: "STRASSE Straße"))
+            XCTAssertEqual(result.text, "* *")
+            XCTAssertEqual(result.count, 2)
+        }
+    }
+
+    func testOverlapsHideTheEntireUnionWithoutEditingMasks() throws {
+        let result = try XCTUnwrap(Scrubber.hideExtraWords(" acme, ACME-api, api-team, aa, xx, ,acme ", in: "Acme-API-Team aaaa XX"))
+        XCTAssertEqual(result.text, "* * *")
+        XCTAssertEqual(result.count, 3)
+    }
+
+    func testLongWordListIncludesLateMatchesAndOverlappingPrefixes() throws {
+        let words = (0..<10_000).map { "package-\($0)" }.joined(separator: ",")
+        let result = try XCTUnwrap(Scrubber.hideExtraWords(words + ",999-tail", in: "Package-9999 package-9999-tail"))
+        XCTAssertEqual(result.text, "* *")
+        XCTAssertEqual(result.count, 2)
+    }
+
+    func testShortNamesUnicodeAndPunctuationAreLiterals() throws {
+        let result = try XCTUnwrap(Scrubber.hideExtraWords("李,é,a.b,[test],Q,🙂,秘密 公司", in: "李 E\u{301} a.b axb [test] qq 🙂 秘密 公司"))
+        XCTAssertEqual(result.text, "* * * axb * ** * *")
+        XCTAssertEqual(result.count, 8)
+    }
+
+    func testEmptyEditsLeaveUTF8Untouched() throws {
+        let value = "a\u{301}b · abc"
+        let result = try XCTUnwrap(Scrubber.hideExtraWords(" , , \n", in: value))
+        XCTAssertTrue(result.text.utf8.elementsEqual(value.utf8))
+        XCTAssertEqual(result.count, 0)
+    }
+}

@@ -35,11 +35,14 @@ public enum ShellError: Error, LocalizedError {
 /// Something that runs tools. The executor and providers depend on this, so tests can
 /// substitute a fake.
 public protocol ToolRunning: Sendable {
+    var cacheSettings: [String: String] { get }
     func run(_ tool: String, _ arguments: [String], timeout: Duration) async throws -> ToolOutput
     func isInstalled(_ tool: String) -> Bool
 }
 
 extension ToolRunning {
+    public var cacheSettings: [String: String] { [:] }
+
     public func run(_ tool: String, _ arguments: [String]) async throws -> ToolOutput {
         try await run(tool, arguments, timeout: .seconds(60))
     }
@@ -54,6 +57,8 @@ public struct Shell: ToolRunning {
     public init(tools: ToolLocator) {
         self.tools = tools
     }
+
+    public var cacheSettings: [String: String] { tools.cacheSettings }
 
     public func isInstalled(_ tool: String) -> Bool { tools.url(for: tool) != nil }
 

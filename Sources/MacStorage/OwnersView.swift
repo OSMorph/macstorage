@@ -196,7 +196,7 @@ struct Inspector: View {
             } else if item.tier == .leaveAlone || item.tier == .notRemovable {
                 Text("0 bytes").foregroundStyle(.secondary)
             } else {
-                HStack(spacing: 2) { if item.reclaimableIsUpperBound { Text("≤") }; MeasureText(measure: item.reclaimable) }
+                HStack(spacing: 2) { if item.reclaimableIsUpperBound { Text("≤").accessibilityLabel("At most") }; MeasureText(measure: item.reclaimable) }
             }
         }
     }

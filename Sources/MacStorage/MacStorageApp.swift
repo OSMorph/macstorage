@@ -256,11 +256,14 @@ struct SnapshotTour {
             try? await Task.sleep(for: .milliseconds(250))
         }
         log("no window appeared; creating one")
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: MainContent.defaultSize), styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        // Like the app's own window, the content view spans the toolbar from the start, so the
+        // content size is the whole window's and adding the toolbar later doesn't change it.
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: MainContent.defaultSize),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
-        // Resizable down to the same minimum as the app's own window.
         let host = NSHostingView(rootView: MainContent(slot: slot))
-        host.sizingOptions = .minSize
+        // MainContent sets the window minimum in both paths.
+        host.sizingOptions = []
         window.contentView = host
         window.makeKeyAndOrderFront(nil)
         return window
@@ -431,6 +434,9 @@ struct SnapshotTour {
     private func check(_ surface: Surface) -> Result<Shown, Failure> {
         func fail(_ problem: String) -> Result<Shown, Failure> { .failure(Failure(description: problem)) }
         guard window.isVisible, let content = window.contentView else { return fail("the main window isn't showing") }
+        guard window.contentMinSize == MainContent.minimumSize else {
+            return fail("the window's minimum is \(window.contentMinSize), expected \(MainContent.minimumSize)")
+        }
         guard content.bounds.size == size else { return fail("the window's content is \(content.bounds.size), not \(size)") }
         let host: NSWindow, hostSize: CGSize
         switch surface {

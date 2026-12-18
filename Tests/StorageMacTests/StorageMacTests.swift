@@ -329,7 +329,7 @@ final class CleanupSafetyTests: XCTestCase {
         let tools = FakeTools([{ $0.hasPrefix("nix-store") ? ToolOutput(status: 1, stdout: "", stderr: "error: cannot delete path 'b' since it is still alive") : nil }])
         let result = await executor(tools).perform(step([Target("a"), Target("b")], action: .runOnTargets(Command("nix-store", ["--delete"]), .mac), kind: .nixDeadPaths), previewTime: .now)
         guard case .failed(let error) = result.outcome else { return XCTFail("\(result.outcome)") }
-        XCTAssertTrue(error.contains("may have removed some targets"))
+        XCTAssertEqual(error, "error: cannot delete path 'b' since it is still alive\nThe tool may have removed some targets before it failed. Scan again to see what's left.")
         XCTAssertEqual(result.executed, ["nix-store --delete a b   [failed: error: cannot delete path 'b' since it is still alive]"])
     }
 

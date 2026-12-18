@@ -136,6 +136,13 @@ public enum Demo {
     /// The walkthrough run's free-space readings. Canned: demo mode reads nothing.
     public static let walkthroughFreeSpace = FreeSpace(before: gb(511.8), after: gb(546.9))
 
+    /// When demo mode's next simulated event happens: a run 20 minutes, a Trash deletion 10
+    /// minutes, after the latest event in `runs` (the walkthrough scan if nothing ran yet).
+    /// Never read from the clock, so dates stay the same across launches and appearances.
+    public static func nextRunStart(after runs: [RunRecord]) -> Date { latestEvent(runs).addingTimeInterval(20 * 60) }
+    public static func nextTrashDeletion(after runs: [RunRecord]) -> Date { latestEvent(runs).addingTimeInterval(10 * 60) }
+    static func latestEvent(_ runs: [RunRecord]) -> Date { runs.flatMap { [$0.finished] + $0.trashDeletions.map(\.date) }.max() ?? scanDate }
+
     /// Separate canned observations. The entries' sizes never determine free space.
     public static func trashDeletion(_ entries: [TrashEntry], in run: RunRecord, date: Date) -> RunRecord.TrashDeletion {
         let readings = run.freeSpace == walkthroughFreeSpace
@@ -250,7 +257,7 @@ public enum Demo {
             if scenario == .failed, step.item.kind == .nixDeadPaths {
                 stopped = true
                 let problem = "error: cannot delete path '\(step.approvedTargets[1].id)' since it is still alive. To find out why, use: nix-store --query --roots and nix-store --query --referrers-closure / error: 1 of 3 approved store paths could not be deleted because another profile started using it after the scan"
-                return .init(step: step, outcome: .failed(error: problem + ". The tool may have removed some targets before it failed. Scan again to see what's left."),
+                return .init(step: step, outcome: .failedWithPossibleRemovals(problem),
                              executed: [command + "   [failed: \(problem)]"])
             }
             return .init(step: step, outcome: .done(measured: measured[step.item.kind]), executed: [command])

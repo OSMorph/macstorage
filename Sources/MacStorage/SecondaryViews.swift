@@ -438,7 +438,7 @@ struct CleanupView: View {
                                             Text("partly cleaned since this scan").font(.caption).foregroundStyle(.secondary)
                                         }
                                         Text(item.action.destination?.label ?? "").font(.caption).foregroundStyle(.secondary)
-                                        HStack(spacing: 2) { if item.reclaimableIsUpperBound { Text("≤") }; MeasureText(measure: item.reclaimable) }
+                                        HStack(spacing: 2) { if item.reclaimableIsUpperBound { Text("≤").accessibilityLabel("At most") }; MeasureText(measure: item.reclaimable) }
                                             .frame(width: 90, alignment: .trailing)
                                     }
                                 }

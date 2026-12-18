@@ -89,6 +89,11 @@ public enum StepOutcome: Codable, Equatable, Sendable {
     case notRun(reason: String)
     case failed(error: String)
 
+    /// Keep the tool's own diagnostic separate from the app's advice.
+    public static func failedWithPossibleRemovals(_ diagnostic: String) -> Self {
+        .failed(error: diagnostic + "\nThe tool may have removed some targets before it failed. Scan again to see what's left.")
+    }
+
     /// True when the step removed something (all or part of what was approved).
     public var didRun: Bool {
         switch self {
@@ -305,6 +310,12 @@ public struct RunRecord: Codable, Equatable, Identifiable, Sendable {
     }
     private var compact: Bool?
 
+    /// Without an end reading, `finished` may only be a journal checkpoint.
+    public var endReadingDate: Date? {
+        guard let after = freeSpace?.after, after >= 0 else { return nil }
+        return finished
+    }
+
     public init(id: UUID = UUID(), started: Date, finished: Date, steps: [StepResult], trashDeletions: [TrashDeletion] = [], freeSpace: FreeSpace? = nil) {
         self.id = id
         self.started = started
@@ -453,9 +464,8 @@ public enum Receipt {
     public static func text(_ run: RunRecord) -> String {
         let summary = run.summary
         var timing = "Started \(run.started.formatted(date: .abbreviated, time: .shortened))"
-        // An interrupted journal's finish date is the last checkpoint, not an end reading.
-        if let after = summary.freeSpace.after, after >= 0 {
-            timing += " · finished \(run.finished.formatted(date: .abbreviated, time: .shortened))"
+        if let end = run.endReadingDate {
+            timing += " · finished \(end.formatted(date: .abbreviated, time: .shortened))"
         }
         var lines = ["macstorage cleanup receipt", "\(timing): \(summary.outcome)"]
         if run.isCompact { lines.append(partialNote) }

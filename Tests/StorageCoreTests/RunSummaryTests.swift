@@ -102,6 +102,31 @@ final class RunSummaryTests: XCTestCase {
         XCTAssertEqual(later.summary.remaining, "2.0 GB remaining in this record")
     }
 
+    func testDemoEventsFollowTheLatestEventAtFixedIntervals() throws {
+        let minute: TimeInterval = 60
+        var runs = Demo.history().runs
+        let first = Demo.nextRunStart(after: runs)
+        XCTAssertEqual(first, Demo.scanDate.addingTimeInterval(20 * minute), "the first run follows the walkthrough scan")
+        runs.insert(RunRecord(started: first, finished: first.addingTimeInterval(90), steps: []), at: 0)
+        let second = Demo.nextRunStart(after: runs)
+        XCTAssertEqual(second, runs[0].finished.addingTimeInterval(20 * minute))
+        runs.insert(RunRecord(started: second, finished: second.addingTimeInterval(90), steps: []), at: 0)
+        // A deletion follows the latest event even when it's for the older run.
+        let firstDeletion = Demo.nextTrashDeletion(after: runs)
+        XCTAssertEqual(firstDeletion, runs[0].finished.addingTimeInterval(10 * minute))
+        runs[1].trashDeletions.append(.init(date: firstDeletion, deleted: [], refused: []))
+        let laterDeletion = Demo.nextTrashDeletion(after: runs)
+        XCTAssertEqual(laterDeletion, firstDeletion.addingTimeInterval(10 * minute))
+        runs[0].trashDeletions.append(.init(date: laterDeletion, deleted: [], refused: []))
+        let third = Demo.nextRunStart(after: runs)
+        XCTAssertEqual(third, laterDeletion.addingTimeInterval(20 * minute))
+        // The example keeps its fixed run and later deletion; the next run follows that deletion.
+        let example = try XCTUnwrap(Demo.exampleHistory(.exampleAfterTrash).runs.first)
+        XCTAssertEqual(example.started, Demo.exampleScanDate.addingTimeInterval(20 * minute))
+        XCTAssertEqual(example.trashDeletions.map(\.date), [example.finished.addingTimeInterval(26 * 3600)])
+        XCTAssertEqual(Demo.nextRunStart(after: [example]), example.finished.addingTimeInterval(26 * 3600 + 20 * minute))
+    }
+
     func testDemoExceptionsShowDifferentEvidenceForTheSamePlan() {
         let down = Demo.exampleRun(.freeSpaceDown), missing = Demo.exampleRun(.readingMissing)
         XCTAssertEqual(down.freeSpace?.change, -1_500_000_000)
@@ -111,6 +136,7 @@ final class RunSummaryTests: XCTestCase {
         XCTAssertEqual(failed.freeSpace?.change, 1_700_000_000)
         XCTAssertEqual(failed.steps.map(\.outcomeLabel), ["Done", "Failed", "Not run", "Not run", "Not run", "Not run", "Not run"])
         XCTAssertEqual(failed.summary.columns.map(\.amount), ["1.8 GB reduction", "No steps ran", "No steps ran"])
+        XCTAssertTrue(Receipt.text(failed).contains("after the scan\nThe tool may have removed some targets before it failed."))
         XCTAssertTrue(failed.trashed.isEmpty)
         XCTAssertTrue(Demo.exampleRun(.partialReceipt).isCompact)
     }
@@ -125,6 +151,8 @@ final class RunSummaryTests: XCTestCase {
             (FreeSpace(before: 24 * gb, after: nil), "Free space change wasn't measured", "24.0 GB before · not measured after", false),
             (FreeSpace(before: nil, after: 27 * gb), "Free space change wasn't measured", "not measured before · 27.0 GB after", false),
             (FreeSpace(before: -1, after: 27 * gb), "Free space change wasn't measured", "not measured before · 27.0 GB after", false),
+            (FreeSpace(before: 24 * gb, after: -1), "Free space change wasn't measured", "24.0 GB before · not measured after", false),
+            (FreeSpace(before: 0, after: 0), "Free space on your Mac was unchanged", "0 bytes before · 0 bytes after", true),
             (FreeSpace(before: nil, after: nil), "Free space change wasn't measured", nil, false),
         ]
         for (f, headline, readings, explained) in cases {
@@ -132,7 +160,7 @@ final class RunSummaryTests: XCTestCase {
             run.freeSpace = f
             XCTAssertEqual(f.headline, headline)
             XCTAssertEqual(f.readingsText, readings)
-            if f.after == nil { XCTAssertFalse(Receipt.text(run).contains(" · finished ")) }
+            XCTAssertEqual(Receipt.text(run).contains(" · finished "), (f.after ?? -1) >= 0)
             XCTAssertEqual(run.summary.freeSpaceCaveat, explained ? caveat : nil, "every measured change is explained, whatever its size: \(headline)")
             XCTAssertEqual(run.summary.columns, exampleRun().summary.columns, "free space never changes a destination's figures")
         }

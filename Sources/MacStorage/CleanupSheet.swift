@@ -412,10 +412,10 @@ struct ResultsPhase: View {
     }
 }
 
-/// Without a closing reading, the last journal checkpoint may not be the end of the run.
+/// The interval shown alongside the run's readings in Results and History.
 func readingInterval(_ run: RunRecord) -> String {
-    let start = run.started, end = run.finished
-    guard let after = run.freeSpace?.after, after >= 0 else { return "Started \(start.formatted(date: .abbreviated, time: .shortened))" }
+    let start = run.started
+    guard let end = run.endReadingDate else { return "Started \(start.formatted(date: .abbreviated, time: .shortened))" }
     return (min(start, end)..<max(start, end)).formatted(date: .abbreviated, time: .shortened)
 }
 

@@ -232,7 +232,7 @@ public struct CleanupExecutor: Sendable {
         let freed = before.flatMap { b in after.map { max(0, b - $0) } }
         result.outcome = Self.withMeasured(result.outcome, freed)
         if case .failed(let error) = result.outcome, freed == nil, !result.executed.isEmpty, result.step.approvedTargets.count > 1 {
-            result.outcome = .failed(error: error + " The tool may have removed some targets before it failed; scan again to see what's left.")
+            result.outcome = .failedWithPossibleRemovals(error)
         }
         return result
     }

@@ -316,9 +316,7 @@ final class AppModel {
             }
             let record: RunRecord
             if demo {
-                let previous = history.runs.first
-                let lastEvent = previous?.trashDeletions.last?.date ?? previous?.finished ?? Demo.scanDate
-                record = await DemoExecutor.run(plan, started: lastEvent.addingTimeInterval(20 * 60), stop: stop, progress: report)
+                record = await DemoExecutor.run(plan, started: Demo.nextRunStart(after: history.runs), stop: stop, progress: report)
             } else {
                 record = await CleanupExecutor(tools: Shell(tools: await locator())).run(plan, stop: stop, progress: report, journal: journal)
             }
@@ -385,14 +383,14 @@ final class AppModel {
         await lastSave?.value
         // The record on disk is the full one, unless this session has changes it couldn't save.
         let demo = demo, store = store, useMemory = demo || unsavedRuns[run.id] != nil
+        let demoRuns = demo ? history.runs : []
         // Deleting tens of gigabytes takes a while: keep it off the main actor. The deletion
         // is added to the full record, not the compact copy History loaded.
         let (deletion, full) = await offload {
             let full = useMemory ? run : store.fullRun(run.id) ?? run
             let deletion: RunRecord.TrashDeletion
             if demo {
-                let lastEvent = full.trashDeletions.last?.date ?? full.finished
-                deletion = Demo.trashDeletion(chosen, in: full, date: lastEvent.addingTimeInterval(10 * 60))
+                deletion = Demo.trashDeletion(chosen, in: full, date: Demo.nextTrashDeletion(after: demoRuns))
             } else {
                 deletion = CleanupExecutor.confirmedTrashDeletion(chosen)
             }

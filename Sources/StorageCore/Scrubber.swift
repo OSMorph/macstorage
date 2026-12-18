@@ -339,8 +339,9 @@ extension Scrubber {
         }
 
         var prefixes = [Prefix()]
-        for item in input.split(separator: ",") {
-            let word = item.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+        // A comma can share a Character with a neighboring Unicode mark.
+        for item in input.unicodeScalars.split(separator: ",") {
+            let word = String(item).trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
             guard !word.isEmpty else { continue }
             var node = 0
             for letter in word.unicodeScalars.flatMap(folded) {

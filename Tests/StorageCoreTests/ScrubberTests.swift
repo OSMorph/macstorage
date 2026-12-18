@@ -136,6 +136,16 @@ final class ScrubberRegressionTests: XCTestCase {
 }
 
 final class DiagnosticRedactionTests: XCTestCase {
+    func testCommasSeparateExtraWordsEvenWhenGroupedWithAdjacentScalars() throws {
+        let text = "macOS 15.2.0\n782153\nabc"
+        for middle in ["xyz", "\u{200D}abc", "\u{0301}abc", "abc\u{0600}"] {
+            let words = "782153,\(middle),15.2.0"
+            let result = try XCTUnwrap(Scrubber.hideExtraWords(words, in: text))
+            XCTAssertEqual(result.text, "macOS *\n*\nabc", middle.debugDescription)
+            XCTAssertEqual(result.count, 2)
+        }
+    }
+
     func testUnicodeCaseExpansionHidesTheFullMatchInEitherOrder() throws {
         for words in ["Acces,Acceß", "Acceß,Acces"] {
             let result = try XCTUnwrap(Scrubber.hideExtraWords(words, in: "Full Disk Access on"))

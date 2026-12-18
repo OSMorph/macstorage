@@ -133,7 +133,8 @@ struct CacheFolder: Sendable {
     }
 
     var unchanged: Bool {
-        Self.resolve(reported, excluding: excluded) == resolved && FileSizes.identity(resolved)?.isSameObject(as: identity) == true
+        guard let current = Self.resolve(reported, excluding: excluded), current.utf8.elementsEqual(resolved.utf8) else { return false }
+        return FileSizes.identity(resolved)?.isSameObject(as: identity) == true
             && FileSizes.identity(parentPath)?.isSameObject(as: parent) == true && access(resolved, R_OK | X_OK) == 0
     }
 
@@ -143,8 +144,9 @@ struct CacheFolder: Sendable {
         guard unchanged else {
             let path = reported as NSString
             var st = stat()
-            guard path.lastPathComponent == (resolved as NSString).lastPathComponent,
-                  Self.resolve(path.deletingLastPathComponent, excluding: excluded) == parentPath,
+            guard path.lastPathComponent.utf8.elementsEqual((resolved as NSString).lastPathComponent.utf8),
+                  let currentParent = Self.resolve(path.deletingLastPathComponent, excluding: excluded),
+                  currentParent.utf8.elementsEqual(parentPath.utf8),
                   lstat(reported, &st) == -1, errno == ENOENT,
                   lstat(resolved, &st) == -1, errno == ENOENT,
                   access(parentPath, R_OK | X_OK) == 0,

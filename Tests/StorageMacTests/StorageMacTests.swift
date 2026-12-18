@@ -1018,6 +1018,36 @@ final class CleanupSafetyTests: XCTestCase {
         XCTAssertTrue(result.outcome.isDone, "\(result.outcome)")
     }
 
+    private func alternateSpelling(_ path: String) -> String {
+        let composed = path.precomposedStringWithCanonicalMapping
+        return path.utf8.elementsEqual(composed.utf8) ? path.decomposedStringWithCanonicalMapping : composed
+    }
+
+    func testCacheClearRequiresExactResolvedAndApprovedPathsEvenWithUnchangedIdentities() async throws {
+        let folder = home.appending(path: "café/cache")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 8_000).write(to: folder.appending(path: "résumé"))
+        let resolved = try XCTUnwrap(FileSizes.realPath(folder.path))
+        var original = try cacheStep(folder)
+        original.item.resolvedPath = resolved
+        var changedRoot = original, changedEntry = original
+        changedRoot.item.resolvedPath = alternateSpelling(resolved)
+        let entry = try XCTUnwrap(original.approvedTargets.first).id
+        let name = (entry as NSString).lastPathComponent
+        changedEntry.approvedTargets[0].id = String(entry.dropLast(name.count)) + alternateSpelling(name)
+        for (label, changed) in [("resolved folder", changedRoot), ("approved entry", changedEntry)] {
+            let tools = goTools(folder)
+            let result = await executor(tools).perform(changed, previewTime: .now)
+            XCTAssertEqual(tools.calls, ["go env GOCACHE"], label)
+            guard case .skipped = result.outcome else { XCTFail("\(label): \(result.outcome)"); continue }
+        }
+
+        let result = await executor(goTools(folder, clearing: true)).perform(original, previewTime: .now)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+        XCTAssertEqual(result.cacheSizes?.after, 0)
+        XCTAssertNotNil(result.outcome.measured)
+    }
+
     func testCacheRefreshAcceptsNewFilesOnlyAtTheExactScannedLocation() async throws {
         let fm = FileManager.default, folder = home.appending(path: "café")
         try fm.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -1031,8 +1061,7 @@ final class CleanupSafetyTests: XCTestCase {
         XCTAssertEqual(fresh.targets.map(\.id), [resolved + "/new"])
         XCTAssertEqual(fresh.id, item.id)
 
-        let composed = resolved.precomposedStringWithCanonicalMapping
-        item.resolvedPath = resolved.utf8.elementsEqual(composed.utf8) ? resolved.decomposedStringWithCanonicalMapping : composed
+        item.resolvedPath = alternateSpelling(resolved)
         let respelled = await LanguageCachesProvider.refreshed(item, ctx)
         XCTAssertNil(respelled)
         item.resolvedPath = resolved
@@ -1408,15 +1437,32 @@ final class CleanupSafetyTests: XCTestCase {
     }
 
     func testARedirectedParentCantConfirmZeroEvenIfBothLeavesAreGone() async throws {
-        let fm = FileManager.default, parent = home.appending(path: "parent"), other = home.appending(path: "other")
+        let fm = FileManager.default, parent = home.appending(path: "café")
         let alias = home.appending(path: "alias"), folder = parent.appending(path: "cache")
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        // Use canonically equivalent names when the volume can store them separately.
+        let alternate = home.appending(path: "cafe\u{301}")
+        let other = fm.fileExists(atPath: alternate.path) ? home.appending(path: "other") : alternate
         try fm.createDirectory(at: other, withIntermediateDirectories: true)
-        try fm.createSymbolicLink(at: alias, withDestinationURL: parent)
+
+        try fm.createSymbolicLink(at: alias, withDestinationURL: other)
+        try await checkUnmeasuredClear(alias) {
+            try fm.removeItem(at: alias)
+            try fm.createSymbolicLink(at: alias, withDestinationURL: parent)
+        }
+
         try await checkUnmeasuredClear(alias.appending(path: "cache")) {
             try fm.removeItem(at: folder)
             try fm.removeItem(at: alias)
             try fm.createSymbolicLink(at: alias, withDestinationURL: other)
+        }
+
+        // Both names disappear under the same parent, but the reported leaf was a link.
+        try fm.removeItem(at: other)
+        try fm.createSymbolicLink(at: other, withDestinationURL: parent)
+        try await checkUnmeasuredClear(other) {
+            try fm.removeItem(at: other)
+            try fm.removeItem(at: parent)
         }
     }
 

@@ -174,16 +174,17 @@ public struct CleanupExecutor: Sendable {
         let options = ScanContext(tools: tools, home: home, fullDiskAccess: fullDiskAccess).walk()
         guard let folder = CacheFolder(root, options) else { return skip("The folder couldn't be checked again.") }
         guard case .folder(let scanned)? = step.item.scopeGuard, folder.identity.isSameObject(as: scanned),
-              step.item.resolvedPath == nil || step.item.resolvedPath == folder.resolved else {
+              step.item.resolvedPath?.utf8.elementsEqual(folder.resolved.utf8) ?? true else {
             return skip("The folder was replaced since the scan.")
         }
         let (current, before) = await offload { FileSizes.manifest(folder.resolved, options) }
         guard before.isComplete else { return skip("The folder couldn't be listed completely again.") }
         // A new name, or a name now holding a different object, wasn't reviewed. An approved
         // file the tool rewrote in place (an index, a trim stamp) is still the one reviewed.
-        let approved = Dictionary(step.approvedTargets.map { ($0.id, $0.identity) }, uniquingKeysWith: { a, _ in a })
+        // Swift String keys would merge distinct names with canonically equivalent spellings.
+        let approved = Dictionary(step.approvedTargets.lazy.map { (Array($0.id.utf8), $0.identity) }, uniquingKeysWith: { a, _ in a })
         let unreviewed = current.filter { t in
-            guard let seen = approved[t.id], let seen, let now = t.identity else { return true }
+            guard let seen = approved[Array(t.id.utf8)], let seen, let now = t.identity else { return true }
             return !now.isSameObject(as: seen)
         }.count
         guard unreviewed == 0 else {

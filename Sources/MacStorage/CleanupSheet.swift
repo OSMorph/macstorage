@@ -69,7 +69,7 @@ struct PreviewPhase: View {
                     .toggleStyle(.checkbox)
                 }
                 HStack {
-                    Text("Before each step the app checks its list again. If anything changed, it skips that step and tells you.")
+                    Text("If a check fails, the app may skip a whole step. For Trash moves, it can skip individual items and move the rest.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button("Cancel", role: .cancel) { model.sheet = nil }.keyboardShortcut(.cancelAction)

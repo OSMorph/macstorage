@@ -279,17 +279,18 @@ struct TargetList: View {
     @State private var showAll = false
     @State private var exportError: String?
 
-    private var matches: [Target] { filter.isEmpty ? targets : targets.filter { $0.id.localizedCaseInsensitiveContains(filter) } }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             TextField("Filter \(plural(targets.count, unit))", text: $filter).textFieldStyle(.roundedBorder)
-            let shown = showAll ? matches : Array(matches.prefix(300))
+            // Source indices stay stable across filters even when distinct path spellings compare equal.
+            let filtered = filter.isEmpty ? nil : targets.indices.filter { targets[$0].id.localizedCaseInsensitiveContains(filter) }
+            let count = filtered?.count ?? targets.count
+            let limit = showAll ? count : 300
+            let shown = filtered?.prefix(limit) ?? ArraySlice(targets.indices.prefix(limit))
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 1) {
-                    // Distinct path spellings can compare equal as Swift strings.
-                    ForEach(shown.indices, id: \.self) { i in
-                        let t = shown[i]
+                    ForEach(shown, id: \.self) { i in
+                        let t = targets[i]
                         HStack {
                             Text(t.id).font(.system(.caption, design: .monospaced)).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
                                 .help(t.id)
@@ -301,13 +302,13 @@ struct TargetList: View {
                             if let b = t.bytes { Text(formatBytes(b)).font(.caption).foregroundStyle(.secondary).monospacedDigit() }
                         }
                     }
-                    if matches.isEmpty { Text("Nothing matches “\(filter)”.").font(.caption).foregroundStyle(.secondary) }
+                    if count == 0 { Text("Nothing matches “\(filter)”.").font(.caption).foregroundStyle(.secondary) }
                 }
             }
             .frame(maxHeight: 160)
             HStack(spacing: 12) {
-                if matches.count > shown.count {
-                    Button("Show all \(plural(matches.count, filter.isEmpty ? unit : "match", filter.isEmpty ? nil : "matches"))") { showAll = true }.buttonStyle(.link)
+                if count > shown.count {
+                    Button("Show all \(plural(count, filter.isEmpty ? unit : "match", filter.isEmpty ? nil : "matches"))") { showAll = true }.buttonStyle(.link)
                 }
                 Button("Export list…") { export() }.buttonStyle(.link)
                 Text("Export always writes all \(plural(targets.count, unit)).").font(.caption).foregroundStyle(.secondary)

@@ -349,7 +349,8 @@ struct SnapshotTour {
         model.openPreview()
         try await shot("sheet-preview", .sheet("preview")) { phase == "preview" }
         guard case .preview(let plan)? = model.sheet else { throw Failure(description: "sheet-preview: the preview closed") }
-        model.run(plan)
+        // The tour confirms the sample picks after capturing the unticked box.
+        model.run(previewTime: plan.previewTime, confirmedPicks: true)
         // A shorter settle: the demo run reaches its results within seconds.
         try await shot("sheet-running", .sheet("running"), settle: .milliseconds(300)) { phase == "running" }
         try await shot("sheet-results", .sheet("results")) { phase == "results" }

@@ -294,7 +294,11 @@ final class AppModel {
         sheet = .preview(plan)
     }
 
-    func run(_ plan: CleanupPlan) {
+    /// Bind consent to the displayed preview. Close it if the scan expired so the reason is visible.
+    func run(previewTime: Date, confirmedPicks: Bool) {
+        guard case .preview(let plan)? = sheet, plan.previewTime == previewTime,
+              plan.pickedSteps.isEmpty || confirmedPicks else { return }
+        guard cleanupBlocked == nil else { sheet = nil; return }
         stopSignal = StopSignal()
         stopping = false
         journalFailed = false

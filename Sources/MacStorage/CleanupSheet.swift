@@ -73,7 +73,7 @@ struct PreviewPhase: View {
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button("Cancel", role: .cancel) { model.sheet = nil }.keyboardShortcut(.cancelAction)
-                    Button("Run \(plural(plan.steps.count, "step"))") { model.run(plan) }
+                    Button("Run \(plural(plan.steps.count, "step"))") { model.run(previewTime: plan.previewTime, confirmedPicks: confirmedPicks) }
                         .buttonStyle(.borderedProminent)
                         .disabled(!plan.pickedSteps.isEmpty && !confirmedPicks)
                         .help(!plan.pickedSteps.isEmpty && !confirmedPicks ? "Tick the confirmation for your picked files first." : "")
@@ -104,10 +104,14 @@ struct StepPreview: View {
             if case .clearFolder(_, let root, _) = step.item.action { Text("Resolved: \(root)").font(.caption).foregroundStyle(.secondary) }
             ForEach(warnings, id: \.self) { Label($0, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(Color.warningText) }
             if !step.approvedTargets.isEmpty {
-                DisclosureGroup("Show exactly what this removes (\(plural(step.approvedTargets.count, step.item.targetUnit)))", isExpanded: $showList) {
+                // In a List row, SwiftUI exposed the DisclosureGroup as a heading with no action.
+                Button("\(showList ? "Hide" : "Show exactly") what this removes (\(plural(step.approvedTargets.count, step.item.targetUnit)))") { showList.toggle() }
+                    .buttonStyle(.link).font(.caption)
+                if showList {
+                    // Reserve space for the filter and actions plus up to 160 points of scrolling rows.
                     TargetList(targets: step.approvedTargets, unit: step.item.targetUnit)
+                        .font(.caption).frame(height: 76 + min(160, CGFloat(step.approvedTargets.count) * 17))
                 }
-                .font(.caption)
             }
         }
         .padding(.vertical, 4)

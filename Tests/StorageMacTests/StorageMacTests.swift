@@ -1098,6 +1098,51 @@ final class CleanupSafetyTests: XCTestCase {
         }
     }
 
+    func testFixedPoetryFolderSharedWithAToolIsExcludedFromTotalsAndCleanup() async throws {
+        let poetry = home.appending(path: "Library/Caches/pypoetry"), alias = home.appending(path: "alias")
+        try FileManager.default.createDirectory(at: poetry, withIntermediateDirectories: true)
+        try Data(repeating: 7, count: 16_384).write(to: poetry.appending(path: "wheel"))
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: poetry)
+        let normal = await LanguageCachesProvider().scan(ScanContext(tools: FakeTools(), home: home.path, fullDiskAccess: false))
+        let item = try XCTUnwrap(normal.owners.first?.items.first)
+        XCTAssertEqual(item.kind, .poetryCache)
+        XCTAssertEqual(item.onDisk, FileSizes.measure(poetry.path).onDisk)
+        XCTAssertEqual(item.action, .moveToTrash)
+        XCTAssertEqual(item.targets.first?.identity, FileSizes.identity(poetry.path))
+        for query in ["pnpm store path", "go env GOCACHE"] {
+            let tools = FakeTools([{ $0 == query ? ToolOutput(status: 0, stdout: alias.path) : nil }])
+            let scan = await LanguageCachesProvider().scan(ScanContext(tools: tools, home: home.path, fullDiskAccess: false))
+            XCTAssertTrue(scan.owners.isEmpty, query)
+            XCTAssertTrue(scan.coverage.contains { $0.status == .skipped && $0.detail.contains("same folder") })
+            XCTAssertEqual(tools.calls.count, 6)
+        }
+    }
+
+    func testPnpmOnlyReportsAnUpperBoundForACompleteStore() async throws {
+        let store = home.appending(path: "Library"), mail = store.appending(path: "Mail")
+        try FileManager.default.createDirectory(at: mail, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 32_768).write(to: store.appending(path: "package"))
+        try Data(repeating: 2, count: 16_384).write(to: mail.appending(path: "message"))
+        let tools = FakeTools([{ $0 == "pnpm store path" ? ToolOutput(status: 0, stdout: store.path) : nil }])
+        let stopped = StopSignal()
+        stopped.stop()
+        for ctx in [ScanContext(tools: tools, home: home.path, fullDiskAccess: false),
+                    ScanContext(tools: tools, home: home.path, fullDiskAccess: true, stop: stopped)] {
+            let partial = await LanguageCachesProvider().scan(ctx)
+            XCTAssertTrue(partial.owners.isEmpty)
+            XCTAssertTrue(partial.coverage.contains { $0.area == "pnpm store" && $0.status == .skipped })
+        }
+        let full = await LanguageCachesProvider().scan(ScanContext(tools: tools, home: home.path, fullDiskAccess: true))
+        let item = try XCTUnwrap(full.owners.first?.items.first)
+        let size = FileSizes.measure(store.path)
+        XCTAssertEqual(item.kind, .pnpmStore)
+        XCTAssertEqual(item.onDisk, .bytes(size.allocated))
+        XCTAssertEqual(item.reclaimable, .bytes(size.privateBytes))
+        XCTAssertTrue(item.reclaimableIsUpperBound)
+        XCTAssertEqual(item.action, .userRunsCommand("pnpm store prune", needsAdmin: false))
+        XCTAssertEqual(tools.calls.count, 18)
+    }
+
     func testOnlyTheFiveClearableCachesResolveAndNpmMeasuresOnlyCacache() async throws {
         let fm = FileManager.default, real = try cacheFolder(), link = home.appending(path: "alias ")
         try fm.createSymbolicLink(at: link, withDestinationURL: real)
@@ -1171,6 +1216,14 @@ final class CleanupSafetyTests: XCTestCase {
         XCTAssertEqual(result.outcome, .done(measured: max(0, before.privateBytes - residue.privateBytes)))
     }
 
+    // The Data volume path and Unicode case folding depend on the fixture's filesystem.
+    private func documentsAliases() throws -> [String] {
+        let documents = home.path + "/Documents"
+        let identity = try XCTUnwrap(FileSizes.identity(documents))
+        return ["/System/Volumes/Data" + documents, home.path + "/Document\u{017F}"]
+            .filter { FileSizes.identity($0)?.isSameObject(as: identity) == true }
+    }
+
     func testReportedAndResolvedProtectedCachesAreExcludedFromScanRefreshAndRecheck() async throws {
         let fm = FileManager.default, allowed = try cacheFolder(), protected = home.appending(path: "Documents/cache")
         try fm.createDirectory(at: protected, withIntermediateDirectories: true)
@@ -1180,8 +1233,10 @@ final class CleanupSafetyTests: XCTestCase {
         try fm.createSymbolicLink(atPath: home.path + "/indirect", withDestinationPath: "Documents/link")
         var spellings = ["Documents/link", "link", "./Documents/link", "/Documents//link", "alias/link", "indirect", "Documents/../go-build"]
         if fm.fileExists(atPath: home.path + "/documents/link") { spellings.append("documents/link") }
-        for spelling in spellings {
-            let path = home.path + "/" + spelling
+        var paths = spellings.map { home.path + "/" + $0 }
+        for alias in try documentsAliases() { paths += [alias + "/cache", alias + "/link"] }
+        for path in paths {
+            let spelling = path.replacingOccurrences(of: home.path, with: "~")
             let tools = FakeTools([{ $0 == "go env GOCACHE" ? ToolOutput(status: 0, stdout: path) : nil }])
             let permitted = ScanContext(tools: tools, home: home.path, fullDiskAccess: true)
             let full = await LanguageCachesProvider().scan(permitted)
@@ -1229,10 +1284,13 @@ final class CleanupSafetyTests: XCTestCase {
         let documents = home.appending(path: "Documents"), link = documents.appending(path: "link")
         try fm.createDirectory(at: documents, withIntermediateDirectories: false)
         try fm.createSymbolicLink(at: link, withDestinationURL: folder)
-        try fm.createSymbolicLink(at: alias, withDestinationURL: folder)
-        try await checkUnmeasuredClear(alias) {
+        for root in [documents.path] + (try documentsAliases()) {
+            try fm.createSymbolicLink(at: alias, withDestinationURL: folder)
+            try await checkUnmeasuredClear(alias) {
+                try fm.removeItem(at: alias)
+                try fm.createSymbolicLink(atPath: alias.path, withDestinationPath: root + "/link")
+            }
             try fm.removeItem(at: alias)
-            try fm.createSymbolicLink(at: alias, withDestinationURL: link)
         }
     }
 

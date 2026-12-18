@@ -52,9 +52,22 @@ public struct WalkOptions: Sendable {
         self.limit = limit
         self.stop = stop
     }
+}
 
-    // Match exclusions however the path is spelled (/var/… is /private/var/… on disk).
-    fileprivate var excludedLocations: Set<String> { excluding.union(excluding.compactMap(FileSizes.realPath)) }
+/// APFS can expose one directory under different names or volume paths. Keep
+/// both a protected link's own identity and the identity of its destination.
+private struct ExcludedLocations {
+    let paths: Set<String>
+    private let identities: [FileIdentity]
+
+    init(_ excluding: Set<String>) {
+        paths = excluding.union(excluding.compactMap(FileSizes.realPath))
+        identities = paths.compactMap(FileSizes.identity)
+    }
+
+    func contains(_ entry: stat) -> Bool {
+        identities.contains { $0.device == Int64(entry.st_dev) && $0.inode == UInt64(entry.st_ino) }
+    }
 }
 
 /// The tool's spelling is part of the approval. Walk only the directory it actually
@@ -75,8 +88,10 @@ struct CacheFolder: Sendable {
 
     /// A link inside an excluded directory can lead back out. Check each component
     /// before entering it, expanding links before interpreting any following "..".
-    private static func resolve(_ path: String, excluding excluded: Set<String>) -> String? {
-        guard !excluded.isEmpty else { return FileSizes.realPath(path) }
+    private static func resolve(_ path: String, excluding paths: Set<String>) -> String? {
+        guard !paths.isEmpty else { return FileSizes.realPath(path) }
+        let excluded = ExcludedLocations(paths)
+        let spellings = Set(excluded.paths.map { $0.lowercased() })
         var remaining = Array(path.components(separatedBy: "/").reversed())
         var directory: [String] = []
         var links = 0
@@ -85,7 +100,7 @@ struct CacheFolder: Sendable {
             if part == ".." { _ = directory.popLast(); continue }
             let next = "/" + (directory + [part]).joined(separator: "/")
             var st = stat()
-            guard !excluded.contains(next.lowercased()), lstat(next, &st) == 0 else { return nil }
+            guard !spellings.contains(next.lowercased()), lstat(next, &st) == 0, !excluded.contains(st) else { return nil }
             if st.st_mode & S_IFMT == S_IFLNK {
                 links += 1
                 guard links <= 40, let target = try? FileManager.default.destinationOfSymbolicLink(atPath: next),
@@ -98,13 +113,13 @@ struct CacheFolder: Sendable {
         }
         guard let real = FileSizes.realPath(path) else { return nil }
         let folded = real.lowercased()
-        guard !excluded.contains(where: { FolderAttribution.isInside(folded, $0) }) else { return nil }
+        guard !spellings.contains(where: { FolderAttribution.isInside(folded, $0) }) else { return nil }
         return real
     }
 
     init?(_ reported: String, _ options: WalkOptions) {
         guard Self.validPath(reported), !options.excluding.contains(where: { FolderAttribution.isInside(reported, $0) }) else { return nil }
-        excluded = Set(options.excludedLocations.map { $0.lowercased() })
+        excluded = options.excluding
         guard let resolved = Self.resolve(reported, excluding: excluded), resolved != "/",
               FileSizes.isDirectory(resolved), access(resolved, R_OK | X_OK) == 0,
               let identity = FileSizes.identity(resolved) else { return nil }
@@ -256,10 +271,10 @@ public enum FileSizes {
     /// with hard links counted once.
     private static func walk(_ path: String, _ options: WalkOptions, into size: inout FolderSize, entry: (String, stat) -> Void) {
         let deadline = ContinuousClock.now + options.limit
-        let excluded = options.excludedLocations
+        let excluded = ExcludedLocations(options.excluding)
         var seenInodes = Set<UInt64>()
         var st = stat()
-        guard !excluded.contains(path), lstat(path, &st) == 0 else { size.unreadable += 1; return }
+        guard !excluded.paths.contains(path), lstat(path, &st) == 0, !excluded.contains(st) else { size.unreadable += 1; return }
         let rootDevice = st.st_dev
 
         func add(_ p: String, _ st: stat) {
@@ -287,7 +302,7 @@ public enum FileSizes {
             entry(p, st)
             switch st.st_mode & S_IFMT {
             case S_IFDIR:
-                if st.st_dev != rootDevice || excluded.contains(p)
+                if st.st_dev != rootDevice || excluded.paths.contains(p) || excluded.contains(st)
                     || (options.skipGitCheckouts && FileManager.default.fileExists(atPath: p + "/.git")) {
                     walker.skipDescendants()
                     size.skippedSubtrees += 1

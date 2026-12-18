@@ -99,6 +99,10 @@ public struct LanguageCachesProvider: Provider {
                 // pnpm alone decides what to prune. Don't make a manifest or a cleanup guard.
                 let size = FileSizes.measure(folder.resolved, options)
                 guard folder.unchanged else { return nil }
+                guard size.isComplete, size.skippedSubtrees == 0 else {
+                    // Its identity can still rule out another cache claiming the same folder.
+                    return (Fact(kind, onDisk: .atLeast(size.allocated), reclaimable: .unknown, path: reported), folder.identity)
+                }
                 return (Fact(kind, onDisk: size.onDisk, reclaimable: size.reclaimable, path: reported), folder.identity)
             }
             let (targets, size) = FileSizes.manifest(folder.resolved, options)
@@ -112,12 +116,17 @@ public struct LanguageCachesProvider: Provider {
     }
 
     /// A folder the app moves to the Trash as a whole, or one only the user handles.
-    private func folder(_ ctx: ScanContext, _ kind: ItemKind, _ path: String) async -> Fact? {
+    private func folder(_ ctx: ScanContext, _ kind: ItemKind, _ path: String) async -> MeasuredCache? {
         let p = ctx.expand(path), options = ctx.walk()
-        guard ctx.exists(p), !ctx.isProtected(p) else { return nil }
-        let size = await offload { FileSizes.measure(p, options) }
-        return Fact(kind, onDisk: size.onDisk, sharedBytes: size.shared > 0 ? size.shared : nil, reclaimable: size.reclaimable,
-                    targets: [Target(p, bytes: size.privateBytes, identity: FileSizes.identity(p))], path: p)
+        return await offload {
+            guard let folder = CacheFolder(p, options) else { return nil }
+            // Compare resolved folders, but measure and approve the original Trash target.
+            let size = FileSizes.measure(p, options)
+            guard folder.unchanged, let target = FileSizes.identity(p) else { return nil }
+            let fact = Fact(kind, onDisk: size.onDisk, sharedBytes: size.shared > 0 ? size.shared : nil, reclaimable: size.reclaimable,
+                            targets: [Target(p, bytes: size.privateBytes, identity: target)], path: p)
+            return (fact, folder.identity)
+        }
     }
 
     public func scan(_ ctx: ScanContext) async -> ProviderResult {
@@ -129,8 +138,19 @@ public struct LanguageCachesProvider: Provider {
         async let pnpm = cache(ctx, .pnpmStore)
         let asked = [await goMod, await goBuild, await npm, await uv, await pip, await pnpm]
         var failures = asked.compactMap(\.1)
-        // No single command can claim a folder reported by more than one cache.
-        let reports = asked.compactMap(\.0)
+        let settings = (ctx.tools as? Shell)?.tools.cacheSettings ?? [:]
+        let cargo = settings["CARGO_HOME"] ?? "~/.cargo", rustup = settings["RUSTUP_HOME"] ?? "~/.rustup", gradle = settings["GRADLE_USER_HOME"] ?? "~/.gradle"
+        let fixed = [
+            await folder(ctx, .voltaToolchains, "~/.volta"),
+            await folder(ctx, .poetryCache, "~/Library/Caches/pypoetry"),
+            await folder(ctx, .pyenvVersions, "~/.pyenv/versions"),
+            await folder(ctx, .cargoRegistry, cargo + "/registry"),
+            await folder(ctx, .rustupToolchains, rustup + "/toolchains"),
+            await folder(ctx, .gradleCaches, gradle + "/caches"),
+            await folder(ctx, .mavenRepository, "~/.m2/repository"),
+        ]
+        // No single cache can claim a folder shared with another, even a fixed path.
+        let reports = asked.compactMap(\.0) + fixed.compactMap { $0 }
         var unique: [ItemKind: Fact] = [:]
         for (fact, identity) in reports {
             if reports.contains(where: { $0.fact.kind != fact.kind && $0.identity.isSameObject(as: identity) }) { continue }
@@ -140,17 +160,23 @@ public struct LanguageCachesProvider: Provider {
             failures.append(CoverageEntry(area: "Shared cache folders", status: .skipped,
                 detail: "Multiple caches reported the same folder. Those caches were left out of totals and cleanup."))
         }
-        let go = [unique[.goModuleCache], unique[.goBuildCache]].compactMap { $0 }
-        let node = [unique[.npmCache], unique[.pnpmStore], await folder(ctx, .voltaToolchains, "~/.volta")].compactMap { $0 }
-        let python = [unique[.uvCache], unique[.pipCache], await folder(ctx, .poetryCache, "~/Library/Caches/pypoetry"), await folder(ctx, .pyenvVersions, "~/.pyenv/versions")].compactMap { $0 }
-        let settings = (ctx.tools as? Shell)?.tools.cacheSettings ?? [:]
-        let cargo = settings["CARGO_HOME"] ?? "~/.cargo", rustup = settings["RUSTUP_HOME"] ?? "~/.rustup", gradle = settings["GRADLE_USER_HOME"] ?? "~/.gradle"
-        let rust = [await folder(ctx, .cargoRegistry, cargo + "/registry"), await folder(ctx, .rustupToolchains, rustup + "/toolchains")].compactMap { $0 }
-        let java = [await folder(ctx, .gradleCaches, gradle + "/caches"), await folder(ctx, .mavenRepository, "~/.m2/repository")].compactMap { $0 }
-        let owners = [("go", "Go", go), ("node", "Node.js", node), ("python", "Python", python), ("rust", "Rust", rust), ("jvm", "Java (Gradle, Maven)", java)]
-            .compactMap { id, name, facts -> Owner? in
-            facts.isEmpty ? nil : Owner(id: id, name: name, kind: .developerTools,
-                                        location: facts.compactMap(\.path).map(ctx.display).joined(separator: ", "), items: facts.map(Rules.item))
+        if unique[.pnpmStore]?.onDisk.isExact == false {
+            unique[.pnpmStore] = nil
+            failures.append(CoverageEntry(area: "pnpm store", status: .skipped,
+                detail: "The pnpm store couldn't be measured completely, so it was left out of totals."))
+        }
+        let groups: [(String, String, [ItemKind])] = [
+            ("go", "Go", [.goModuleCache, .goBuildCache]),
+            ("node", "Node.js", [.npmCache, .pnpmStore, .voltaToolchains]),
+            ("python", "Python", [.uvCache, .pipCache, .poetryCache, .pyenvVersions]),
+            ("rust", "Rust", [.cargoRegistry, .rustupToolchains]),
+            ("jvm", "Java (Gradle, Maven)", [.gradleCaches, .mavenRepository]),
+        ]
+        let owners = groups.compactMap { id, name, kinds -> Owner? in
+            let facts = kinds.compactMap { unique[$0] }
+            guard !facts.isEmpty else { return nil }
+            return Owner(id: id, name: name, kind: .developerTools,
+                         location: facts.compactMap(\.path).map(ctx.display).joined(separator: ", "), items: facts.map(Rules.item))
         }
         let coverage = owners.isEmpty ? [] : [CoverageEntry(area: area, status: .measured, detail: owners.map(\.name).joined(separator: ", ") + ".")]
         return ProviderResult(owners: owners, coverage: coverage + failures)

@@ -162,22 +162,16 @@ final class AppModel {
         } else {
             let store = store
             Task {
-                let (saved, history, missing, incomplete) = await offload {
+                let (saved, history, unsavedIDs, incomplete) = await offload {
                     var incomplete = false
-                    let recovered = store.recoverJournaledRuns { incomplete = true }
+                    var unsaved: [RunRecord] = []
+                    store.recoverJournaledRuns(onIncomplete: { incomplete = true }, onSaveFailure: { unsaved.append($0) })
                     var history = store.loadHistory()
-                    // Recovery can read a journal but fail to add it to History. That
-                    // attempt still counts, just like a run we couldn't save this session.
-                    let indexed = Set(history.runs.map(\.id))
-                    let missing = recovered.filter { !indexed.contains($0.id) }
-                    if !missing.isEmpty {
-                        history.runs += missing
-                        history.runs.sort { $0.started > $1.started }
-                    }
-                    return (store.loadSnapshot(), history, missing.map(\.id), incomplete)
+                    history.keepUnsaved(unsaved)
+                    return (store.loadSnapshot(), history, unsaved.map(\.id), incomplete)
                 }
                 incompleteRecovery = incomplete
-                for id in missing { unsavedRuns[id] = "A recovered cleanup record couldn't be added to History." }
+                for id in unsavedIDs { unsavedRuns[id] = "History is showing the recovered copy." }
                 if let saved { load(saved, history: history) } else { self.history = history }
                 loading = false
             }
@@ -290,9 +284,7 @@ final class AppModel {
             // even if a run retry just finished while this scan was being saved.
             let unsaved = unsavedAtStart.union(unsavedRuns.keys)
             var merged = saved
-            merged.runs.removeAll { unsaved.contains($0.id) }
-            merged.runs += history.runs.filter { unsaved.contains($0.id) }
-            merged.runs.sort { $0.started > $1.started }
+            merged.keepUnsaved(history.runs.filter { unsaved.contains($0.id) })
             if retry {
                 // Keep checkbox changes and any re-listed items made since the failure.
                 history = merged
@@ -562,6 +554,17 @@ final class AppModel {
 
     /// For the automated screenshot tour: show the welcome screen without data.
     func setSnapshot(_ s: Snapshot?) { snapshot = s }
+}
+
+private extension History {
+    /// Failed saves can leave an older copy with the same ID. Keep the full run for retry.
+    mutating func keepUnsaved(_ unsaved: [RunRecord]) {
+        guard !unsaved.isEmpty else { return }
+        let ids = Set(unsaved.map(\.id))
+        runs.removeAll { ids.contains($0.id) }
+        runs += unsaved
+        runs.sort { $0.started > $1.started }
+    }
 }
 
 enum FullDiskAccess {

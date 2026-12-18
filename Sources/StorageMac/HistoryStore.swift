@@ -123,9 +123,9 @@ public struct HistoryStore: Sendable {
     /// Brings History up to date with the full records: runs that were journaled but never
     /// finished (the app quit or crashed mid-run), and runs whose full record changed after
     /// their compact copy was written (a later save stopped halfway). Returns those runs.
-    /// Report any gap where we can't tell which cleanups were attempted.
+    /// Report unreadable journals separately from full records that need a save retry.
     @discardableResult
-    public func recoverJournaledRuns(onIncomplete: () -> Void = {}) -> [RunRecord] {
+    public func recoverJournaledRuns(onIncomplete: () -> Void = {}, onSaveFailure: (RunRecord) -> Void = { _ in }) -> [RunRecord] {
         let runs = folder.appending(path: "Runs")
         let files: [String]
         do { files = try FileManager.default.contentsOfDirectory(atPath: runs.path) }
@@ -136,18 +136,21 @@ public struct HistoryStore: Sendable {
         // date however recently history.json itself was written.
         let stale = files.compactMap { name -> RunRecord? in
             guard name.hasSuffix(".json"), let id = UUID(uuidString: (name as NSString).deletingPathExtension) else { return nil }
-            guard let full = fullRun(id), full.id == id else {
-                if compact[id] == nil { onIncomplete() }
-                return nil
-            }
+            guard let full = fullRun(id) else { onIncomplete(); return nil }
             return compact[id] == Self.compacted(full) ? nil : full
         }
-        for run in stale { _ = try? save(run) }
+        for run in stale {
+            do { try save(run) }
+            catch { onSaveFailure(run) }
+        }
         return stale
     }
 
-    /// The run in full, or nil if only the compact copy survives.
-    public func fullRun(_ id: UUID) -> RunRecord? { load(runURL(id)) }
+    /// A misplaced file must never supply another cleanup's receipt or Trash entries.
+    public func fullRun(_ id: UUID) -> RunRecord? {
+        guard let run: RunRecord = load(runURL(id)), run.id == id else { return nil }
+        return run
+    }
 
     /// The run's receipt file. It's written again from the full record when it's missing
     /// or older than the record; it's never written from a compact copy over a full one.

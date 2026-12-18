@@ -140,14 +140,17 @@ extension History {
                       result.outcome.isDone, result.leftAlone.isEmpty, planned.targetsComplete,
                       case .bytes(let measured) = planned.onDisk, measured >= 0,
                       let sizes = result.cacheSizes, sizes.before > sizes.after, sizes.after >= 0,
-                      !sizes.resolvedRoot.isEmpty, planned.resolvedPath == sizes.resolvedRoot else { return nil }
+                      // Canonically equivalent strings can name different folders.
+                      !sizes.resolvedRoot.isEmpty, let resolved = planned.resolvedPath,
+                      resolved.utf8.elementsEqual(sizes.resolvedRoot.utf8) else { return nil }
                 return CacheDrop(run: run, root: root, sizes: sizes)
             }
             guard let last = drop(at: 0) else { return nil }
             var intervals: [CacheChange.Interval] = []
             if steps.count > 1, let previous = drop(at: 1) {
                 let date = last.run.started.savedSecond
-                let same = previous.root == last.root && previous.sizes.resolvedRoot == last.sizes.resolvedRoot
+                let same = previous.root.utf8.elementsEqual(last.root.utf8)
+                    && previous.sizes.resolvedRoot.utf8.elementsEqual(last.sizes.resolvedRoot.utf8)
                 intervals.append(previous.interval(next: same ? .beforeCleanup(date: date, bytes: last.sizes.before) : .relocated(date: date)))
             }
             intervals.append(last.interval(next: last.observation(at: scanDate, item: endpoint)))
@@ -173,9 +176,9 @@ private struct CacheDrop {
     func observation(at date: Date, item: Item?) -> CacheChange.Observation {
         guard run.finished.savedSecond < date else { return .pending }
         guard let item, let reported = Rules.cacheRoot(item) else { return .unmeasured(date: date) }
-        guard reported == root else { return .relocated(date: date) }
+        guard reported.utf8.elementsEqual(root.utf8) else { return .relocated(date: date) }
         guard let resolved = item.resolvedPath, !resolved.isEmpty else { return .unmeasured(date: date) }
-        guard resolved == sizes.resolvedRoot else { return .relocated(date: date) }
+        guard resolved.utf8.elementsEqual(sizes.resolvedRoot.utf8) else { return .relocated(date: date) }
         guard item.targetsComplete, case .bytes(let bytes) = item.onDisk, bytes >= 0 else { return .unmeasured(date: date) }
         return .atScan(date: date, bytes: bytes)
     }

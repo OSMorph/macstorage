@@ -191,6 +191,28 @@ final class CacheChangeTests: XCTestCase {
         XCTAssertNotNil(changes(runs, recreated).first?.advice)
     }
 
+    func testCanonicallyEquivalentPathsStillCountAsMovesAtCleanupAndScan() throws {
+        let composed = "/caf\u{e9}", decomposed = "/cafe\u{301}"
+        let original = scan(root: composed, resolved: composed)
+        let first = run(0, gb, 0, from: original), second = run(100, gb, 0, from: original)
+        XCTAssertNotNil(changes([first, second], original).first?.advice)
+        for moved in [scan(root: decomposed, resolved: composed), scan(root: composed, resolved: decomposed)] {
+            let later = run(100, gb, 0, from: moved)
+            let atCleanup = try XCTUnwrap(changes([first, later], moved).first)
+            XCTAssertEqual(atCleanup.intervals.first?.next, .relocated(date: later.started))
+            XCTAssertNil(atCleanup.advice)
+            let atScan = try XCTUnwrap(changes([first, second], moved).first)
+            XCTAssertEqual(atScan.intervals.last?.next, .relocated(date: moved.date))
+            XCTAssertNil(atScan.advice)
+        }
+    }
+
+    func testMeasuredRootMustMatchThePlannedSpellingExactly() {
+        var cleanup = run(0, gb, 0, from: scan(resolved: "/caf\u{e9}"))
+        cleanup.steps[0].cacheSizes?.resolvedRoot = "/cafe\u{301}"
+        XCTAssertTrue(changes([cleanup], scan(resolved: "/cafe\u{301}")).isEmpty)
+    }
+
     func testWholeSecondBoundariesUseScanStartAndSurviveISOReload() throws {
         var runs = example, saved = scan()
         runs[0].finished = date(100.1)

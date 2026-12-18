@@ -88,4 +88,67 @@ final class CacheHistoryStoreTests: XCTestCase {
         XCTAssertEqual(reopened.recoverJournaledRuns { XCTFail("both records are readable") }.map(\.id), [second.id])
         XCTAssertEqual(reopened.loadHistory().runs.map(\.id), [second.id, first.id])
     }
+
+    func testMismatchedJournalIDReportsAGapAndKeepsReceiptsSeparate() throws {
+        let store = HistoryStore(folder: folder)
+        let newest = example.history.runs[0], prior = example.history.runs[1]
+        let receipt = try XCTUnwrap(try store.save(newest))
+        try store.save(prior)
+        let compact = try XCTUnwrap(store.loadHistory().runs.first)
+        let file = folder.appending(path: "Runs/\(newest.id).json")
+        let correct = try Data(contentsOf: file)
+        let priorFile = folder.appending(path: "Runs/\(prior.id).json")
+        let misplaced = try Data(contentsOf: priorFile)
+        try misplaced.write(to: file)
+
+        var incomplete = false
+        XCTAssertTrue(store.recoverJournaledRuns { incomplete = true }.isEmpty)
+        XCTAssertTrue(incomplete)
+        XCTAssertNil(store.fullRun(newest.id))
+        try FileManager.default.removeItem(at: receipt)
+        let regenerated = try store.receipt(compact)
+        XCTAssertEqual(regenerated, receipt)
+        XCTAssertEqual(try String(contentsOf: regenerated, encoding: .utf8), Receipt.text(compact))
+        XCTAssertNil(try store.save(compact))
+        XCTAssertEqual(try Data(contentsOf: file), misplaced)
+        XCTAssertEqual(try Data(contentsOf: priorFile), misplaced)
+
+        try FileManager.default.removeItem(at: file)
+        XCTAssertTrue(store.recoverJournaledRuns { XCTFail("the compact copy alone is valid") }.isEmpty)
+        XCTAssertEqual(store.loadHistory().runs.first, compact)
+        try correct.write(to: file)
+        XCTAssertTrue(store.recoverJournaledRuns { XCTFail("both IDs match") }.isEmpty)
+        XCTAssertEqual(store.fullRun(newest.id)?.id, newest.id)
+    }
+
+    func testFailedRepairOfIndexedSuccessReportsTheFullJournalForRetry() throws {
+        let store = HistoryStore(folder: folder)
+        for run in example.history.runs { try store.save(run) }
+        try store.save(example.snapshot)
+        let indexed = store.loadHistory()
+        XCTAssertNotNil(indexed.cacheChanges(for: example.snapshot).first?.advice)
+
+        var interrupted = example.history.runs[0]
+        interrupted.steps[0].outcome = .failed(error: "interrupted")
+        interrupted.steps[0].cacheSizes = nil
+        interrupted.steps[0].executed = []
+        try store.journal(interrupted)
+        let full = try XCTUnwrap(store.fullRun(interrupted.id))
+        // Runs stays writable, but the stale history.json can't be replaced.
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+        var retry: [RunRecord] = []
+        store.recoverJournaledRuns(onIncomplete: { XCTFail("the journal is readable") }, onSaveFailure: { retry.append($0) })
+        XCTAssertEqual(retry, [full])
+        XCTAssertEqual(store.loadHistory(), indexed)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        try store.save(XCTUnwrap(retry.first))
+        let reopened = HistoryStore(folder: folder)
+        XCTAssertTrue(reopened.recoverJournaledRuns { XCTFail("the repair persisted") }.isEmpty)
+        let repaired = reopened.loadHistory()
+        XCTAssertEqual(repaired.runs.map(\.id), indexed.runs.map(\.id))
+        XCTAssertEqual(repaired.runs.first?.steps.first?.outcome, interrupted.steps[0].outcome)
+        XCTAssertTrue(repaired.cacheChanges(for: example.snapshot).isEmpty)
+    }
 }

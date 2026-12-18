@@ -112,8 +112,10 @@ public enum Diagnostics {
                 && arguments.dropFirst(2).allSatisfy { Scrubber.NixAliases.components($0) != nil }
             let label: String
             if dead { label = "Nix dead paths" }
-            else if sizes { label = arguments.count == 3 ? "Nix sizes (1 path)" : "Nix sizes (\(arguments.count - 2) paths)" }
-            else { label = ToolCall.label(tool, arguments) }
+            else if sizes {
+                let count = arguments.count - 2
+                label = "Nix sizes in bytes (\(count) \(count == 1 ? "path" : "paths"))"
+            } else { label = ToolCall.label(tool, arguments) }
             var call = ToolCall(operation: label, argumentCount: arguments.count, status: status,
                                 elapsed: max(.zero, elapsed), timedOut: timedOut, truncated: truncated)
             // After a gap even a repeated path could be paired with the wrong occurrence.

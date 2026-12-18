@@ -103,8 +103,12 @@ struct DiagnosticsSheet: View {
             Divider()
             HStack {
                 if let error = review.saveError {
-                    Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Color.errorText)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Label {
+                        Text(error).foregroundStyle(.primary)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color.errorText)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
                 } else if review.saving {
                     ProgressView("Saving…").controlSize(.small)
                 }
@@ -126,7 +130,7 @@ struct DiagnosticsSheet: View {
     @ViewBuilder private var preview: some View {
         if let report = review.report {
             Text("\(plural(report.replacementCount, "replacement")) · \(plural(report.omissionCount, "omission"))")
-                .monospacedDigit().foregroundStyle(.secondary)
+                .monospacedDigit().foregroundStyle(.primary)
             ReportPreview(text: report.text)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
@@ -135,8 +139,12 @@ struct DiagnosticsSheet: View {
         } else if review.generating {
             ProgressView("Preparing the report…").frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            Label("Couldn’t create the report. Edit the extra words and try again.", systemImage: "exclamationmark.triangle.fill")
-                .foregroundStyle(Color.errorText).frame(maxWidth: .infinity, maxHeight: .infinity)
+            Label {
+                Text("Couldn’t create the report. Edit the extra words and try again.").foregroundStyle(.primary)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color.errorText)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 

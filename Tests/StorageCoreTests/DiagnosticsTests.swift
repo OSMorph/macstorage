@@ -34,7 +34,7 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertEqual(paths, ["1-package-1", "1-package-2", "2-package-1", "1-package-1", "1-package-2"].map { prefix + $0 })
         XCTAssertEqual(Parse.nixSizes(reviewed.text), 450)
         XCTAssertTrue(reviewed.text.contains("\n125\n0\n200\n125\n"))
-        XCTAssertTrue(reviewed.text.contains("Nix sizes (4 paths)"))
+        XCTAssertTrue(reviewed.text.contains("Nix sizes in bytes (4 paths)"))
         XCTAssertTrue(reviewed.text.contains("1.234 s"))
         XCTAssertEqual(reviewed.replacementCount, 10)
         XCTAssertEqual(reviewed.omissionCount, 0)
@@ -153,7 +153,7 @@ final class DiagnosticsTests: XCTestCase {
         let reviewed = try report(session)
         XCTAssertEqual(reviewed.omissionCount, 0)
         XCTAssertEqual(Parse.paths(reviewed.text).count, 1_000)
-        XCTAssertTrue(reviewed.text.contains("Nix sizes (1000 paths)"))
+        XCTAssertTrue(reviewed.text.contains("Nix sizes in bytes (1000 paths)"))
         XCTAssertTrue(reviewed.text.hasSuffix(rows + "\n"))
         XCTAssertEqual(Parse.nixSizes(reviewed.text), Int64.max)
     }
@@ -168,6 +168,7 @@ final class DiagnosticsTests: XCTestCase {
             var copy = session
             copy.record("nix-store", sizes + inputs.suffix(1), status: .exit(0), elapsed: .zero, stdout: "\(last)")
             let reviewed = try report(copy)
+            XCTAssertTrue(reviewed.text.contains("Nix sizes in bytes (1 path)"))
             XCTAssertEqual(reviewed.omissionCount, last == 1 ? 0 : 1)
             XCTAssertEqual(Parse.nixSizes(reviewed.text), last == 1 ? Int64.max : Int64.max - 1)
         }

@@ -331,7 +331,9 @@ struct HistoryView: View {
                 Text("During this interval").font(.headline).accessibilityAddTraits(.isHeader)
                 ForEach(pair.notes.indices, id: \.self) { i in
                     let line = Text(lines[i]).fixedSize(horizontal: false, vertical: true)
-                    if pair.notes[i].itemID == "go/goBuildCache" { line.snapshotMarker("scan-event") } else { line }
+                    if pair.notes[i].itemID == "go/goBuildCache" {
+                        line.snapshotMarker("scan-event", evidence: .event(pair.notes[i]))
+                    } else { line }
                 }
             }
             .padding(10).frame(maxWidth: .infinity, alignment: .leading)
@@ -391,7 +393,7 @@ struct HistoryView: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("\(name). \(pair.earlierLabel), \(row.before.text). \(pair.laterLabel), \(row.after.text). \(change)")
                 if row.id == "node/npmCache", let delta = row.delta, delta != 0 {
-                    line.snapshotMarker("scan-items")
+                    line.snapshotMarker("scan-items", evidence: .item(pair.earlier.date, pair.later.date, row))
                 } else { line }
             }
         }
@@ -788,7 +790,7 @@ struct CoverageView: View {
                 Button("Export diagnostics…", action: model.openDiagnostics)
                     .disabled(!model.canOpenDiagnostics)
                     .fixedSize()
-                    .snapshotMarker("diagnostics-button")
+                    .snapshotMarker("diagnostics-button", evidence: .coverage(partial: s.isPartial))
                     .padding(12)
             }
         }

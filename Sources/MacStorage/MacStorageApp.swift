@@ -197,7 +197,12 @@ struct SnapshotTour {
     /// Keep rendered identity separate from marker names, which appear in tour diagnostics.
     enum Evidence: Equatable {
         case comparison(Date, Date)
+        case digest(Date, Date, Int64?, ScanDigest)
+        case event(IntervalNote)
+        case item(Date, Date, ScanChange)
         case run(UUID)
+        case coverage(partial: Bool)
+        case inspector(String)
     }
 
     /// What a shot captures.
@@ -668,9 +673,9 @@ struct SnapshotTour {
         try await shot("folders-library", .window("folders")) { model.snapshot?.isPartial == false && model.folderPath == "~/Library" && model.selectedFolder == "Caches" }
         model.openFolder("~")
         model.show(owner: "docker", item: "docker/dockerBuildCache")
-        try await shot("owners-docker", .window("owners")) { model.selectedItemID == "docker/dockerBuildCache" }
+        try await shot("owners-docker", .window("owners", also: ["docker-item"])) { model.selectedItemID == "docker/dockerBuildCache" }
         model.show(owner: "docker", item: "docker/dockerUnusedVolumes")
-        try await shot("owners-docker-volumes", .window("owners")) { model.selectedItemID == "docker/dockerUnusedVolumes" }
+        try await shot("owners-docker-volumes", .window("owners", also: ["docker-item"])) { model.selectedItemID == "docker/dockerUnusedVolumes" }
         model.show(owner: "downloads", item: "downloads/downloads")
         model.picks["downloads/downloads"] = ["~/Downloads/Xcode_26.1.xip", "~/Downloads/Docker.dmg"]
         try await shot("owners-downloads-picked", .window("owners")) { model.selectedItemID == "downloads/downloads" && model.picks["downloads/downloads"]?.count == 2 }
@@ -807,15 +812,42 @@ struct SnapshotTour {
         }
         for marker in markers {
             let name = marker.name
-            if name == "scan-history" {
-                guard let pair = model.historyComparison, marker.evidence == .comparison(pair.earlier.date, pair.later.date) else {
+            switch name {
+            case "scan-history", "scan-compare":
+                let pair = name == "scan-history" ? model.historyComparison : model.latestComparison
+                guard let pair, marker.evidence == .comparison(pair.earlier.date, pair.later.date) else {
                     return fail("the displayed comparison dates are stale")
                 }
-            }
-            if name == "scan-latest-run" {
+            case "scan-digest":
+                guard let pair = model.latestComparison,
+                      marker.evidence == .digest(pair.earlier.date, pair.later.date, pair.diskDelta, pair.digest) else {
+                    return fail("the displayed scan digest is stale")
+                }
+            case "scan-event":
+                guard let note = model.historyComparison?.notes.first(where: { $0.itemID == "go/goBuildCache" }),
+                      marker.evidence == .event(note) else { return fail("the displayed cleanup note is stale") }
+            case "scan-items":
+                guard let pair = model.historyComparison, let row = pair.itemChanges.first(where: { $0.id == "node/npmCache" }),
+                      marker.evidence == .item(pair.earlier.date, pair.later.date, row) else {
+                    return fail("the displayed item change is stale")
+                }
+            case "scan-latest-run":
                 guard let id = model.history.runs.first?.id, marker.evidence == .run(id) else {
                     return fail("the displayed cleanup is stale")
                 }
+            case "results", "trash-confirm", "after-trash":
+                guard case .results(let run)? = model.sheet, marker.evidence == .run(run.id) else {
+                    return fail("the displayed results are stale")
+                }
+            case "diagnostics-button":
+                guard let scan = model.snapshot, marker.evidence == .coverage(partial: scan.isPartial) else {
+                    return fail("the displayed scan coverage is stale")
+                }
+            case "docker-item":
+                guard let id = model.selectedItemID, marker.evidence == .inspector(id) else {
+                    return fail("the displayed inspector is stale")
+                }
+            default: break
             }
             guard anchors.contains(name) else {
                 // The section or sheet may extend beyond its viewport. Other mounted rows can be offscreen.

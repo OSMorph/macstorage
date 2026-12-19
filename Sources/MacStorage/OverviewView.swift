@@ -44,7 +44,8 @@ struct OverviewView: View {
                         Text("\(pair.earlierLabel) to \(pair.laterLabel)").font(.callout)
                         Spacer()
                         Button("Compare scans", action: model.compareScans)
-                            .buttonStyle(.link).fixedSize().snapshotMarker("scan-compare")
+                            .buttonStyle(.link).fixedSize()
+                            .snapshotMarker("scan-compare", evidence: .comparison(pair.earlier.date, pair.later.date))
                     }
                 }
                 if let pair {
@@ -59,7 +60,7 @@ struct OverviewView: View {
                     ForEach(digest.findings) { finding in
                         let row = Text(finding.text)
                         if finding.id == digest.findings.first?.id, pair.diskDelta != nil, pair.legacyText == nil {
-                            row.snapshotMarker("scan-digest")
+                            row.snapshotMarker("scan-digest", evidence: .digest(pair.earlier.date, pair.later.date, pair.diskDelta, digest))
                         } else { row }
                     }
                     if let overflow = digest.overflowText { Text(overflow).font(.callout) }

@@ -250,7 +250,8 @@ struct ResultsPhase: View {
         }
         .interactiveDismissDisabled(busy)
         .onChange(of: model.confirmingTrashRunID) { includePicked = false }
-        .snapshotMarker(confirming && !inTrash.isEmpty ? "trash-confirm" : run.trashDeletions.isEmpty ? "results" : "after-trash")
+        .snapshotMarker(confirming && !inTrash.isEmpty ? "trash-confirm" : run.trashDeletions.isEmpty ? "results" : "after-trash",
+                        evidence: .run(run.id))
         .confirmationDialog("This cleanup's record isn't saved", isPresented: $confirmingClose) {
             Button("Try saving again") { Task { await model.persistLatest(run) } }
             Button("Close without saving", role: .destructive) { model.sheet = nil }

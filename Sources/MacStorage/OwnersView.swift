@@ -178,7 +178,10 @@ struct Inspector: View {
 
     @ViewBuilder
     private func details(_ owner: Owner, _ item: Item) -> some View {
-        Text(item.name).font(.title3.weight(.semibold))
+        let title = Text(item.name).font(.title3.weight(.semibold))
+        if SnapshotTour.isActive, owner.id == "docker" {
+            title.snapshotMarker("docker-item", evidence: .inspector(item.id))
+        } else { title }
         Text("\(owner.name) · \(owner.kind.label)").foregroundStyle(.secondary)
         let retired = item.kind == .nixDeadPaths && !item.action.isLocalNixDelete
         if retired {

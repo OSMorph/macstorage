@@ -147,7 +147,7 @@ struct FolderDetail: View {
                 Text(f.name).font(.title3.weight(.semibold))
                 Text("\(model.folderPath)/\(f.name)").font(.caption).foregroundStyle(.secondary)
                 if let b = f.bytes {
-                    let (shares, attributed) = snapshot.folderAttribution(f, in: model.folderPath)
+                    let (shares, attributed) = snapshot.folderAttribution(f, in: model.folderPath, using: model.savedFolders)
                     HStack {
                         SizeBox(value: Text(formatBytes(b)), caption: f.isPartial ? "on disk, at least (some folders inside couldn't be read)" : "on disk")
                         SizeBox(value: Text(attributed.sizeText), caption: "attributed to owners")
@@ -161,7 +161,7 @@ struct FolderDetail: View {
                             }
                         }
                     }
-                    if f.owners.isEmpty {
+                    if shares.isEmpty, attributed == .bytes(0) {
                         let detail = snapshot.disk.isValid ? " It counts as personal files or “Not attributed yet”." : ""
                         Callout("No owner claims this \(model.isFolder(f) ? "folder" : "file")." + detail)
                     }

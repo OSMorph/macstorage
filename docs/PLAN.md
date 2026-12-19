@@ -258,7 +258,7 @@ Result: an updated plan with the paths, commands and distribution option confirm
 
 **R4. What keeps this Nix path live? (proposed 0.5.0).** App build 66 (CI run `50429067951` at `be892c1`) passed all 156 Linux and 312 macOS tests. Reviewers inspected all 180 original demo PNGs across 45 states and verified the ZIP checksum. Both signatures in the universal app (arm64 and x86_64) matched the project's self-signed certificate. Gatekeeper rejected the unnotarized build as expected. The release job was skipped.
 
-**R5. Since the last scan (proposed 0.6.0, in progress).** All 221 Core tests passed locally on Linux with Swift 6.4. In one run, a synthetic history of 500 scans with 120 item records each used 4,905,021 bytes and took 156 ms to encode and save, 197 ms to read and decode. Hosted CI, macOS tests, review of both demo tours and verification of the signed app and ZIP are pending.
+**R5. Since the last scan (proposed 0.6.0, in progress).** At `0daacfc`, 221 Core tests passed on Linux with Swift 6.4 and all 391 tests passed on Apple silicon. Both packaged demo tours produced 204 verified images in total. Checks continue on how older scans display VM disk sizes in folders. In one run, a synthetic history of 500 scans with 120 item records each used 4,905,021 bytes and took 156 ms to encode and save, 197 ms to read and decode. Hosted CI and final artifact review are pending.
 
 **Evidence sources.** The M0 report records observations on one unmanaged Mac. Demo screenshots show the interface with sample data. Installation, permissions and cleanup with real tools need separate checks.
 

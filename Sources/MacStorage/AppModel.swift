@@ -56,6 +56,7 @@ final class AppModel {
     let demo: Bool
     private(set) var snapshot: Snapshot? {
         didSet {
+            savedFolders = snapshot?.displayedFolders
             invalidateScanEvidence()
             refreshPlan()
             // Levels measured for another scan, or during a first scan, don't match this one.
@@ -87,6 +88,7 @@ final class AppModel {
     /// The By folder level shown ("~", "~/Library/Caches"). Change it with `openFolder`.
     private(set) var folderPath = "~"
     var selectedFolder: String?
+    private(set) var savedFolders: Snapshot.FolderDisplay?
     /// Levels below what the scan measured, measured when opened.
     let measuredFolders = FolderMeasurements()
     var search = ""
@@ -711,7 +713,7 @@ final class AppModel {
     /// The entries at `path`: the scan's for the home folder and Library, otherwise those
     /// measured since it was opened.
     func folderLevel(_ path: String) -> FolderLevel? {
-        snapshot?.folders[path].map { FolderLevel(entries: $0) } ?? measuredFolders.levels[path]
+        savedFolders?.levels[path].map { FolderLevel(entries: $0) } ?? measuredFolders.levels[path]
     }
 
     /// True when the entry can be opened: a folder (checked on disk for scans that didn't

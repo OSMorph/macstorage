@@ -44,21 +44,69 @@ public struct Snapshot: Codable, Equatable, Sendable {
 
     public func owner(_ id: String) -> Owner? { owners.first { $0.id == id } }
 
-    /// Older scans saved VM contents as folder shares. Use the recorded association
-    /// with the disk, but leave the saved data and freshly measured descendants alone.
-    package func folderAttribution(_ entry: FolderEntry, in path: String) -> (shares: [OwnerShare], total: Measure) {
-        let shares = entry.owners.compactMap { share -> OwnerShare? in
-            // Older scans could retain a guest share after filtering out a zero-sized VM owner.
-            guard let owner = owner(share.ownerID), share.bytes >= 0 else { return nil }
-            guard folders[path] != nil, owner.hostItems.count != owner.items.count else { return share }
-            if !owner.hostItems.isEmpty {
-                // A pre-R5 mixed share can't be split back into its original paths.
-                return disk.capacityMeasured == nil ? nil : share
+    /// Older scans stored guest sizes and could omit a disk if the remaining
+    /// guest rows summed to zero. Keep these display corrections out of the save.
+    package struct FolderDisplay {
+        package fileprivate(set) var levels: [String: [FolderEntry]]
+        fileprivate var changes: [String: (shares: [OwnerShare], incomplete: Bool)] = [:]
+    }
+
+    package var displayedFolders: FolderDisplay {
+        var display = FolderDisplay(levels: folders)
+        guard !folders.isEmpty else { return display }
+        let byID = Dictionary(grouping: owners, by: \.id).compactMapValues { $0.count == 1 ? $0.first : nil }
+        var disks: [String: [OwnerShare]] = [:]
+        for owner in owners where owner.hostBytes != nil && owner.hostItems.isEmpty {
+            guard byID[owner.id] != nil, let disk = owner.savedDiskPath,
+                  let share = owner.folderShare(matching: { $0 != nil }) else { continue }
+            for path in folders.keys where disk.hasPrefix(path + "/") {
+                let child = disk.dropFirst(path.count + 1).prefix { $0 != "/" }
+                disks[path + "/" + child, default: []].append(share)
             }
-            return owner.folderShare { $0 != nil }
-        }.sorted { $0.bytes > $1.bytes }
-        guard let bytes = shares.map(\.bytes).byteTotal else { return (shares, .atLeast(.max)) }
-        if shares.count == entry.owners.count { return (shares, .bytes(bytes)) }
+        }
+        for (path, entries) in folders {
+            for (i, entry) in entries.enumerated() {
+                let full = path + "/" + entry.name
+                let measured = disks[full]?.filter {
+                    entry.bytes != nil && (entry.isFolder != false || byID[$0.ownerID]?.savedDiskPath == full)
+                } ?? []
+                guard !entry.owners.isEmpty || !measured.isEmpty else { continue }
+                let replacements = Dictionary(uniqueKeysWithValues: measured.map { ($0.ownerID, $0) })
+                var seen = Set<String>()
+                var incomplete = false
+                var shares: [OwnerShare] = []
+                for share in entry.owners + measured where seen.insert(share.ownerID).inserted {
+                    if let disk = replacements[share.ownerID] {
+                        shares.append(disk)
+                    } else if let owner = byID[share.ownerID], share.bytes >= 0,
+                              owner.keepsFolderShare(at: full, legacy: disk.capacityMeasured == nil) {
+                        shares.append(share)
+                    } else {
+                        incomplete = true
+                    }
+                }
+                shares.sort { $0.bytes > $1.bytes }
+                guard shares != entry.owners || !measured.isEmpty else { continue }
+                display.levels[path]?[i].owners = shares
+                display.levels[path]?[i].kind = shares.first.flatMap { byID[$0.ownerID]?.kind } ?? .personalFiles
+                display.changes[full] = (shares, incomplete)
+            }
+        }
+        return display
+    }
+
+    package func folderAttribution(_ entry: FolderEntry, in path: String, using display: FolderDisplay? = nil)
+        -> (shares: [OwnerShare], total: Measure) {
+        let shares: [OwnerShare], incomplete: Bool
+        if folders[path] != nil {
+            (shares, incomplete) = (display ?? displayedFolders).changes[path + "/" + entry.name] ?? (entry.owners, false)
+        } else {
+            // A level measured on demand already uses the nearest enclosing owner.
+            shares = entry.owners.filter { $0.bytes >= 0 && owner($0.ownerID) != nil }
+            incomplete = shares.count != entry.owners.count
+        }
+        guard let bytes = shares.lazy.map(\.bytes).byteTotal else { return (shares, .atLeast(.max)) }
+        if !incomplete { return (shares, .bytes(bytes)) }
         return (shares, shares.isEmpty ? .notMeasured : .atLeast(bytes))
     }
 
@@ -97,6 +145,32 @@ public struct Snapshot: Codable, Equatable, Sendable {
         }
         s.coverage.sort { $0.area < $1.area }
         return s
+    }
+}
+
+private extension Owner {
+    func keepsFolderShare(at path: String, legacy: Bool) -> Bool {
+        let count = hostItems.count
+        if count == items.count { return true }
+        // A pre-R5 mixed share has no per-path breakdown.
+        if count > 0 { return !legacy }
+        // A child measured inside the image directory keeps its own allocation.
+        return savedDiskPath.map { path.hasPrefix($0 + "/") } == true
+    }
+
+    /// Docker records the image directory, Podman the file inside it. Match
+    /// the saved location against that path without consulting today's home.
+    var savedDiskPath: String? {
+        guard location.hasPrefix("~/"), let path = items.first?.path,
+              items.allSatisfy({ $0.path == path }), path.hasPrefix("/") || path.hasPrefix("~/"),
+              path.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
+                .allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil }
+        if path.hasPrefix("~/") { return path == location || path.hasPrefix(location + "/") ? path : nil }
+        let suffix = location.dropFirst()
+        if path.count > suffix.count, path.hasSuffix(suffix) { return location }
+        guard let slash = path.lastIndex(of: "/"), path[..<slash].count > suffix.count,
+              path[..<slash].hasSuffix(suffix) else { return nil }
+        return location + path[slash...]
     }
 }
 

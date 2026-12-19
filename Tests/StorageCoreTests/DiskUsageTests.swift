@@ -59,16 +59,49 @@ final class DiskUsageTests: XCTestCase {
         }
     }
 
+    func testSavedFoldersRestoreOneOmittedVMShareOnlyAlongItsRecordedPath() throws {
+        let path = "/Previous/Library/VM/disk"
+        let vm = Owner(id: "vm", name: "Engine", kind: .developerTools, location: "~/Library/VM", hostBytes: 4, items: [
+            Rules.item(Fact(.podmanUnusedVolumes, onDisk: .bytes(0), path: path)),
+            Rules.item(Fact(.podmanStoppedContainers, onDisk: .bytes(0), path: path))
+        ])
+        var scan = snapshot(.init(total: 100, free: 20, purgeable: 0, dataVolumeUsed: 60))
+        scan.owners = [vm]
+        let library = FolderEntry(name: "Library", bytes: 9, kind: .personalFiles)
+        let folder = FolderEntry(name: "VM", bytes: 5, kind: .personalFiles)
+        let adjacent = FolderEntry(name: "VMs", bytes: 5, kind: .personalFiles)
+        scan.folders = ["~": [library], "~/Library": [folder, adjacent]]
+        let display = scan.displayedFolders
+        let host = OwnerShare(ownerID: vm.id, bytes: 4)
+        XCTAssertEqual(display.levels["~"]?.first?.owners, [host])
+        let row = try XCTUnwrap(display.levels["~/Library"]?.first)
+        XCTAssertEqual(row.kind, .developerTools)
+        XCTAssertEqual(row.owners, [host])
+        XCTAssertEqual(scan.folderAttribution(row, in: "~/Library", using: display).total, .bytes(4))
+        XCTAssertEqual(display.levels["~/Library"]?.last, adjacent)
+        XCTAssertEqual(scan.folders["~"], [library])
+        for other in [nil, "/Previous/Library/VMs/disk", "/Elsewhere/Library/VM/disk"] {
+            scan.owners[0].items[1].path = other
+            XCTAssertEqual(scan.displayedFolders.levels, scan.folders)
+        }
+    }
+
     func testSavedFolderShowsTheHostAllocationWithoutChangingRecordedShares() throws {
         let oldDisk = try JSONDecoder().decode(DiskUsage.self, from: Data(#"{"total":100,"free":20,"purgeable":0}"#.utf8))
         var scan = snapshot(oldDisk)
+        scan.owners = [Owner(id: "app", name: "App", kind: .apps, location: "~/cache",
+                             items: [Rules.item(Fact(.appCache, onDisk: .bytes(10), path: "~/cache/app"))])]
         let guest = Rules.item(Fact(.podmanUnusedImages, onDisk: .bytes(30), path: "~/cache/disk"))
         scan.owners.append(Owner(id: "vm", name: "Engine", kind: .developerTools, location: "~/cache", hostBytes: 4, items: [guest]))
-        let cache = OwnerShare(ownerID: "go", bytes: 10)
+        let cache = OwnerShare(ownerID: "app", bytes: 10)
         let folder = FolderEntry(name: "cache", bytes: 20, kind: .developerTools, owners: [OwnerShare(ownerID: "vm", bytes: 30), cache])
         scan.folders = ["~": [folder]]
         var saved = try JSONDecoder().decode(Snapshot.self, from: JSONEncoder().encode(scan))
-        let display = saved.folderAttribution(folder, in: "~")
+        let projected = saved.displayedFolders
+        let row = try XCTUnwrap(projected.levels["~"]?.first)
+        XCTAssertEqual(row.kind, .apps)
+        XCTAssertEqual(row.bytes, 20)
+        let display = saved.folderAttribution(row, in: "~", using: projected)
         XCTAssertEqual(display.shares, [cache, OwnerShare(ownerID: "vm", bytes: 4)])
         XCTAssertEqual(display.total, .bytes(14))
         XCTAssertEqual(saved, scan)

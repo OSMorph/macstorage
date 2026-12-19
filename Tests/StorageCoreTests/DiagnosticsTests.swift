@@ -66,14 +66,16 @@ final class DiagnosticsTests: XCTestCase {
 
     func testOnlyExactLocalInvocationsCanProduceSamples() throws {
         var session = Diagnostics.Session()
-        let otherCalls = [
+        var otherCalls: [[String]] = [
             ["--gc", "--print-dead"], ["--gc", "--print-roots"], ["-q", "--size", path],
             dead + ["--extra"], Array(dead.reversed()), ["--store", "auto", "--gc"], ["--store", "auto", "--delete", path],
             ["--store", "other", "--gc", "--print-roots"], ["--store", "other", "--gc", "--print-dead"],
             roots + ["PrivateSearch"], ["--gc", "--print-roots", "--store", "auto"], roots + ["--store", "auto"],
+        ]
+        otherCalls.append(contentsOf: [
             sizes, sizes + [path, "/Users/Other Person"], sizes + [path, "--remote"], ["--query", "--size", path],
             sizes + Array(repeating: path, count: 1_001),
-        ]
+        ])
         for args in otherCalls {
             session.record("nix-store", args, status: .exit(0), elapsed: .zero, stdout: "\(path)\n4039\n/private -> \(path)\n")
         }

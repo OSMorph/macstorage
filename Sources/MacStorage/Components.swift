@@ -83,17 +83,25 @@ func forecastText(_ f: Forecast) -> String {
         : "Full in about \(plural(Int((f.daysUntilFull / 30).rounded()), "month")) at this rate"
 }
 
-/// A size that may be unknown: never collapses to a dash.
+extension Measure {
+    var sizeText: String {
+        switch self {
+        case .bytes(let b): formatBytes(b)
+        case .atLeast(let b): "≥ " + formatBytes(b)
+        case .notMeasured: "Not measured"
+        case .unknown: "Unknown"
+        }
+    }
+}
+
 struct MeasureText: View {
     let measure: Measure
-    var unknown = "Unknown"
 
     var body: some View {
         switch measure {
-        case .bytes(let b): Text(formatBytes(b)).monospacedDigit()
-        case .atLeast(let b): Text("≥ " + formatBytes(b)).monospacedDigit().help("At least this much. The actual size may be larger.")
-        case .notMeasured: Text("Not measured").foregroundStyle(.secondary)
-        case .unknown: Text(unknown).foregroundStyle(.secondary)
+        case .bytes: Text(measure.sizeText).monospacedDigit()
+        case .atLeast: Text(measure.sizeText).monospacedDigit().help("At least this much. The actual size may be larger.")
+        case .notMeasured, .unknown: Text(measure.sizeText).foregroundStyle(.secondary)
         }
     }
 }

@@ -159,7 +159,7 @@ struct SearchSuggestions: View {
             let owners = s.owners.filter { $0.name.localizedCaseInsensitiveContains(q) || $0.location.localizedCaseInsensitiveContains(q) }
             let items = s.owners.flatMap { o in o.items.filter { $0.name.localizedCaseInsensitiveContains(q) }.map { (o, $0) } }
             ForEach(owners) { o in
-                Button { model.show(owner: o.id); model.search = "" } label: { Label("\(o.name) · \(formatBytes(o.onDisk))", systemImage: "square.grid.2x2") }
+                Button { model.show(owner: o.id); model.search = "" } label: { Label("\(o.name) · \(o.onDiskMeasure.sizeText)", systemImage: "square.grid.2x2") }
             }
             ForEach(items, id: \.1.id) { o, item in
                 Button { model.show(owner: o.id, item: item.id); model.search = "" } label: { Label("\(o.name) · \(item.name)", systemImage: "doc") }

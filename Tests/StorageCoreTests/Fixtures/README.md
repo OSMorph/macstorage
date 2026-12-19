@@ -10,6 +10,7 @@ minimal excerpt reviewed after the app's own anonymizer, never a whole report.
 | `brew-cleanup-n.txt` | `brew cleanup -n` | `USER` stands for the account name; package and sizes are examples. |
 | `buildx-du-verbose.txt` | `docker buildx du --verbose` | Record IDs are made-up strings; one reclaimable record and one cache mount in use. |
 | `docker-system-df.jsonl` | `docker system df --format '{{json .}}'` | One JSON object per line with Docker's rounded sizes. |
+| `nix-roots.txt` | `nix-store --store auto --gc --print-roots` | Handwritten pairs based on the Nix 2.35.0 [print branch](https://github.com/NixOS/nix/blob/2.35.0/src/nix/nix-store/nix-store.cc#L638-L659) and [temporary root syntax](https://github.com/NixOS/nix/blob/2.35.0/src/libstore/gc.cc#L196). Includes plain and quoted examples, a censored label and an invalid nested target. |
 
 Tests that need no file (cleanup run records, free-space readings, receipts) build their
 synthetic inputs inline in the test code.

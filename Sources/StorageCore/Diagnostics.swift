@@ -106,14 +106,19 @@ public enum Diagnostics {
         public mutating func record(_ tool: String, _ arguments: [String], status: ToolCall.Status,
                                     elapsed: Duration, timedOut: Bool = false, truncated: Bool = false,
                                     stdout: String = "") {
-            let dead = tool == "nix-store" && arguments == ["--gc", "--print-dead"]
-            let sizeQuery = tool == "nix-store" && arguments.starts(with: ["-q", "--size"])
-            let sizes = sizeQuery && (3...1_002).contains(arguments.count)
-                && arguments.dropFirst(2).allSatisfy { Scrubber.NixAliases.components($0) != nil }
+            let local = tool == "nix-store" && arguments.starts(with: Rules.nixStoreArguments)
+            let operation = arguments.dropFirst(Rules.nixStoreArguments.count)
+            let dead = local && operation == ["--gc", "--print-dead"]
+            let roots = local && operation == ["--gc", "--print-roots"]
+            let sizeQuery = local && operation.starts(with: ["-q", "--size"])
+            let paths = operation.dropFirst(2)
+            let sizes = sizeQuery && (1...1_000).contains(paths.count)
+                && paths.allSatisfy { Scrubber.NixAliases.components($0) != nil }
             let label: String
             if dead { label = "Nix dead paths" }
+            else if roots { label = "Nix roots" }
             else if sizes {
-                let count = arguments.count - 2
+                let count = paths.count
                 label = "Nix sizes in bytes (\(count) \(count == 1 ? "path" : "paths"))"
             } else { label = ToolCall.label(tool, arguments) }
             var call = ToolCall(operation: label, argumentCount: arguments.count, status: status,
@@ -128,10 +133,10 @@ public enum Diagnostics {
                 let rows = stdout.utf8.count { $0 == 10 } + (stdout.utf8.last == 10 ? 0 : 1)
                 call.omittedRows = rows
                 if status == .exit(0), !timedOut, !truncated {
-                    if dead {
-                        capturePaths(stdout, in: &call, limit: limit)
-                    } else if sizes, rows == arguments.count - 2 {
-                        captureSizes(stdout, paths: arguments.dropFirst(2), in: &call, limit: limit)
+                    if dead || roots {
+                        capturePaths(stdout, roots: roots, in: &call, limit: limit)
+                    } else if sizes, rows == paths.count {
+                        captureSizes(stdout, paths: paths, in: &call, limit: limit)
                     }
                 }
             }
@@ -139,24 +144,30 @@ public enum Diagnostics {
             calls.append(call)
         }
 
-        private mutating func capturePaths(_ output: String, in call: inout ToolCall, limit: Int) {
+        private mutating func capturePaths(_ output: String, roots: Bool, in call: inout ToolCall, limit: Int) {
             // Avoid splitting a large stream into an array or retaining slices of its storage.
+            let lengths = roots ? NixRoots.lineBytes : Scrubber.NixAliases.pathBytes
             var rest = output.utf8[...]
-            while !rest.isEmpty {
-                let end = rest.firstIndex(of: 10) ?? rest.endIndex
-                let row = rest[..<end]
-                rest = rest[end...].dropFirst()
-                guard Scrubber.NixAliases.pathBytes.contains(row.count) else { continue }
-                let path = String(decoding: row, as: UTF8.self)
-                guard let parts = Scrubber.NixAliases.components(path) else { continue }
-                guard let alias = aliases.replace(parts, fitting: limit - call.sample.utf8.count - 1) else {
+            while let row = NixRoots.nextRow(in: &rest, quotedLinks: roots) {
+                guard lengths.contains(row.count) else { continue }
+                let line = String(decoding: row, as: UTF8.self)
+                let space = limit - call.sample.utf8.count - 1
+                let alias: String?
+                if roots {
+                    guard let pair = NixRoots.parseLine(line) else { continue }
+                    alias = aliases.replaceRoot(pair, quoted: line.hasPrefix("\""), fitting: space)
+                } else {
+                    guard let parts = Scrubber.NixAliases.components(line) else { continue }
+                    alias = aliases.replace(parts, fitting: space)
+                }
+                guard let alias else {
                     call.capped = true
                     break
                 }
-                pendingPaths?.append(path.hashValue)
+                if !roots { pendingPaths?.append(line.hashValue) }
                 call.sample += alias + "\n"
                 call.omittedRows -= 1
-                replacements += 2 // store hash and package name
+                replacements += roots ? 3 : 2 // store hash, package name and optional link
             }
         }
 

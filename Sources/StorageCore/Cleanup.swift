@@ -35,7 +35,10 @@ private extension Array where Element == CleanupStep {
     var combinedEstimate: String? {
         let prefixes = Set(map(\.boundPrefix))
         if prefixes.contains("≤ ") && prefixes.contains("≥ ") { return nil }
-        return (prefixes.contains("≤ ") ? "≤ " : prefixes.contains("≥ ") ? "≥ " : "") + ByteFormat.string(map(\.expectedBytes).reduce(0, +))
+        guard let total = lazy.map(\.expectedBytes).byteTotal else {
+            return prefixes.contains("≤ ") ? nil : "≥ " + ByteFormat.string(.max)
+        }
+        return (prefixes.contains("≤ ") ? "≤ " : prefixes.contains("≥ ") ? "≥ " : "") + ByteFormat.string(total)
     }
 }
 
@@ -422,7 +425,7 @@ public struct RunSummary: Equatable, Sendable {
     private static func column(_ d: Destination, _ results: [RunRecord.StepResult]) -> Column? {
         guard !results.isEmpty else { return nil }
         let ran = results.filter(\.outcome.didRun), failed = results.filter(\.isFailed).count
-        let measured = ran.compactMap(\.outcome.measured), total = measured.reduce(0, +)
+        let measured = ran.compactMap(\.outcome.measured)
         let amount: String
         if ran.isEmpty {
             // A skipped Trash step may have tried to move every target and moved none.
@@ -432,7 +435,8 @@ public struct RunSummary: Equatable, Sendable {
         }
         else if d == .trash { amount = "\(ran.flatMap(\.trashed).bytesText) moved" }
         else if measured.isEmpty { amount = "Not re-measured" }
-        else { amount = total == 0 ? "0 bytes measured reduction" : "\(ByteFormat.string(total)) reduction" }
+        else if let total = measured.byteTotal { amount = total == 0 ? "0 bytes measured reduction" : "\(ByteFormat.string(total)) reduction" }
+        else { amount = "Total reduction too large to display" }
 
         var details: [String] = []
         if !ran.isEmpty {

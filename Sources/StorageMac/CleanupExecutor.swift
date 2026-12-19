@@ -87,6 +87,12 @@ public struct CleanupExecutor: Sendable {
     }
 
     func perform(_ step: CleanupStep, previewTime: Date) async -> RunRecord.StepResult {
+        let tool = Self.command(of: step.item)?.tool
+        if step.item.kind == .nixDeadPaths || tool?.split(separator: "/").last?.lowercased() == "nix-store" {
+            guard Self.matchesNixApproval(step) else {
+                return .init(step: step, outcome: .skipped(reason: Rules.nixRescanMessage))
+            }
+        }
         if let problem = await scopeProblem(step) { return .init(step: step, outcome: .skipped(reason: problem)) }
         switch step.item.action {
         case .runOnTargets(let command, _):
@@ -113,6 +119,18 @@ public struct CleanupExecutor: Sendable {
     }
 
     // MARK: Scope
+
+    /// Check the entire list before batch one. Swift string equality alone can equate different path bytes.
+    private static func matchesNixApproval(_ step: CleanupStep) -> Bool {
+        let item = step.item
+        guard item.kind == .nixDeadPaths, item.tier == .safe, item.action.isLocalNixDelete,
+              step.destination == .mac, item.targetsComplete, !item.targets.isEmpty else { return false }
+        var seen = Set<String>()
+        return item.targets.elementsEqual(step.approvedTargets) { reviewed, approved in
+            reviewed == approved && reviewed.id.utf8.elementsEqual(approved.id.utf8)
+                && Scrubber.isNixStorePath(approved.id) && seen.insert(approved.id).inserted
+        }
+    }
 
     /// Why the step no longer acts on what the user reviewed, or nil if it still does.
     private func scopeProblem(_ step: CleanupStep) async -> String? {

@@ -169,8 +169,8 @@ final class SnapshotMarkerView: NSView {
 /// each, for automated QA. Each shot waits, up to a deadline, until its screen is on display and
 /// the app is in the state it shows. Anything else fails the tour instead of being saved.
 ///
-/// Each pass shows receipts, cache changes and diagnostics, then walks the sample Mac. Each scenario
-/// begins with `start()` for a fresh demo model and calls `shot` with the expected surface and state.
+/// Each pass shows receipts, cache changes, diagnostics and Nix roots, then walks the sample Mac.
+/// Each scenario begins with `start()` for a fresh model and calls `shot` with the expected surface and state.
 @MainActor
 struct SnapshotTour {
     let slot: ModelSlot
@@ -186,6 +186,7 @@ struct SnapshotTour {
     /// True only for `--demo --snapshots`, the one launch in which views carry markers.
     static let isActive = LaunchOptions.current.demo && LaunchOptions.current.snapshots != nil
     static let deadline: Duration = .seconds(30)
+    private static let inspectorWidth: CGFloat = 300
     /// The markers RootView puts on its content: exactly one shows at a time.
     static let roots = Set(AppSection.allCases.map(\.rawValue) + ["welcome"])
     private static let cacheMarkers: Set<String> = ["cache-growth", "cleanup-growth", "owner-growth",
@@ -230,6 +231,7 @@ struct SnapshotTour {
                 try await tour.receipts()
                 try await tour.caches()
                 try await tour.diagnostics()
+                try await tour.nixRoots()
                 try await tour.start()
                 try await tour.walk()
             }
@@ -282,9 +284,10 @@ struct SnapshotTour {
 
     /// Starts a pass or scenario afresh: no sheet, a new demo model (the sample scan and history,
     /// the usual ticks, nothing picked, selected or opened) and the window at the pass's size.
-    func start(_ scenario: Demo.Scenario? = nil, cacheScenario: Demo.CacheScenario? = nil) async throws {
+    func start(_ scenario: Demo.Scenario? = nil, cacheScenario: Demo.CacheScenario? = nil,
+               nixScenario: Demo.NixScenario? = nil) async throws {
         model.sheet = nil
-        slot.model = AppModel(demo: true, scenario: scenario, cacheScenario: cacheScenario)
+        slot.model = AppModel(demo: true, scenario: scenario, cacheScenario: cacheScenario, nixScenario: nixScenario)
         window.setContentSize(size)
         _ = try await waitFor(.window("overview"), "start\(suffix)", settle: .milliseconds(300)) { model.sheet == nil && model.section == .overview }
     }
@@ -430,6 +433,98 @@ struct SnapshotTour {
         }
     }
 
+    private func approvesNix(_ item: Item, in plan: CleanupPlan) -> Bool {
+        let steps = plan.steps.filter { $0.item.kind == .nixDeadPaths }
+        guard steps.count == 1, let step = steps.first else { return false }
+        return model.selected.contains(item.id) && item.action.isLocalNixDelete && !item.targets.isEmpty
+            && step.item == item && step.destination == .mac && step.approvedTargets == item.targets
+    }
+
+    /// Inspect direct references without changing the scan or the cleanup it offers.
+    private func nixRoots() async throws {
+        let live = "nix/nixLive"
+        let cases: [(Demo.NixScenario, String, NixRoots.Status?)] = [
+            (.roots, "owners-nix-roots", .complete),
+            (.roots, "owners-nix-filtered", .complete),
+            (.roots, "owners-nix-no-match", .complete),
+            (.checking, "owners-nix-checking", nil),
+            (.partial, "owners-nix-partial", .partial),
+            (.failed, "owners-nix-failed", .unavailable),
+            (.empty, "owners-nix-empty", .empty),
+            (.rescan, "owners-nix-rescan", nil),
+        ]
+        for (scenario, state, status) in cases {
+            try await start(nixScenario: scenario)
+            let name = state + suffix
+            guard let scan = model.snapshot, let accounting = model.accounting, let plan = model.currentPlan,
+                  let dead = scan.owner("nix")?.items.first(where: { $0.kind == .nixDeadPaths }) else {
+                throw Failure(description: "\(name): missing Nix scan or plan")
+            }
+            let selected = model.selected, history = model.history, total = accounting.reclaimable(tier: .safe)
+            func ready(_ item: String) -> Bool {
+                model.section == .owners && model.selectedOwnerID == "nix" && model.selectedItemID == item && model.sheet == nil
+                    && model.snapshot == scan && model.history == history && model.accounting?.reclaimable(tier: .safe) == total
+                    && model.selected == selected && model.picks.isEmpty && model.currentPlan == plan
+            }
+            model.show(owner: "nix", item: scenario == .rescan ? dead.id : live)
+            if scenario == .rescan {
+                try await shot(state, .window("owners", also: [state])) {
+                    ready(dead.id) && model.nixRoots == nil && !model.canCheckNixRoots
+                        && dead.action == .none && dead.tier == .leaveAlone && dead.explanation == Rules.nixRescanMessage
+                        && !selected.contains(dead.id) && !plan.steps.contains { $0.id == dead.id }
+                }
+                continue
+            }
+            guard ready(live), model.nixRoots == nil, model.canCheckNixRoots, approvesNix(dead, in: plan) else {
+                throw Failure(description: "\(name): expected idle live item and local cleanup")
+            }
+            model.checkNixRoots()
+            guard let check = model.nixRoots, check.query.isEmpty, check.expanded.isEmpty else {
+                throw Failure(description: "\(name): missing or stale request")
+            }
+            if scenario == .checking {
+                try await shot(state, .window("owners", also: [state])) {
+                    ready(live) && model.nixRoots === check && check.result == nil && !model.canCheckNixRoots
+                }
+                // Exercise the table binding directly, waiting for the pending UI to disappear.
+                for id in [dead.id, live] {
+                    model.selectedItemID = id
+                    _ = try await waitFor(.window("owners"), name, settle: .milliseconds(300)) {
+                        ready(id) && model.nixRoots == nil && model.canCheckNixRoots == (id == live)
+                    }
+                }
+                continue
+            }
+            guard let result = check.result, result.checkedAt > scan.date.addingTimeInterval(scan.scanDuration), case .listing(let roots) = result.value,
+                  roots.status == status else { throw Failure(description: "\(name): unexpected root result") }
+            let filtered = state == "owners-nix-filtered", missing = state == "owners-nix-no-match"
+            let query = filtered ? "Work tree" : missing ? "missing" : ""
+            if scenario == .roots || scenario == .partial {
+                guard roots.groups.count == 2, let shared = roots.groups.first, shared.title == "sample-tools-1.2",
+                      shared.directReferences == 2, shared.roots.map(\.kind) == [.resultLink, .profileGeneration],
+                      roots.filtered("Work tree") == [shared], roots.filtered("profile-7-link") == [shared],
+                      roots.filtered("missing").isEmpty else {
+                    throw Failure(description: "\(name): unexpected direct references or search results")
+                }
+            }
+            let expanded = filtered ? Set(roots.filtered(query).map(\.id)) : []
+            check.query = query
+            check.expanded = expanded
+            let markers: Set<String> = filtered ? [state, "owners-nix-width"] : [state]
+            try await shot(state, .window("owners", also: markers)) {
+                ready(live) && model.nixRoots === check && model.canCheckNixRoots && check.result?.value == result.value
+                    && check.result?.checkedAt == result.checkedAt && check.query == query && check.expanded == expanded
+            }
+            if scenario == .failed {
+                model.checkNixRoots()
+                _ = try await waitFor(.window("owners", also: ["owners-nix-roots"]), name, settle: .milliseconds(300)) {
+                    guard let retry = model.nixRoots, retry !== check, case .listing(let listing)? = retry.result?.value else { return false }
+                    return ready(live) && model.canCheckNixRoots && listing.status == .complete
+                }
+            }
+        }
+    }
+
     /// Every section, a stopped first scan, then a cleanup from picks through to History.
     private func walk() async throws {
         for section in AppSection.allCases {
@@ -468,7 +563,10 @@ struct SnapshotTour {
         model.selected.insert("docker/dockerUnusedImages")
         try await shot("cleanup-with-picks", .window("cleanup")) { model.selected.contains("docker/dockerUnusedImages") && model.picks["downloads/downloads"]?.count == 2 }
         model.openPreview()
-        try await shot("sheet-preview", .sheet("preview")) { phase == "preview" }
+        try await shot("sheet-preview", .sheet("preview")) {
+            guard case .preview(let plan)? = model.sheet, let dead = full.owner("nix")?.items.first(where: { $0.kind == .nixDeadPaths }) else { return false }
+            return plan.steps.first?.id == dead.id && approvesNix(dead, in: plan)
+        }
         guard case .preview(let plan)? = model.sheet else { throw Failure(description: "sheet-preview: the preview closed") }
         // The tour confirms the sample picks after capturing the unticked box.
         model.run(previewTime: plan.previewTime, confirmedPicks: true)
@@ -525,7 +623,7 @@ struct SnapshotTour {
         var since: ContinuousClock.Instant?
         while true {
             let problem: String
-            switch check(surface) {
+            switch check(surface, preparing: true) {
             case .success(let shown) where ready():
                 if let since, since.duration(to: clock.now) >= settle { return shown }
                 since = since ?? clock.now
@@ -542,8 +640,18 @@ struct SnapshotTour {
         }
     }
 
+    /// Move only the owners divider. The navigation split also contains the inspector.
+    private func narrowInspector(_ marker: NSView) {
+        let ancestors = sequence(first: marker, next: { $0.superview })
+        guard let split = ancestors.first(where: { $0 is NSSplitView }) as? NSSplitView, split.isVertical,
+              split.arrangedSubviews.count == 2, marker.isDescendant(of: split.arrangedSubviews[1]),
+              split.arrangedSubviews[1].bounds.width == marker.bounds.width else { return }
+        split.setPosition(split.bounds.width - split.dividerThickness - Self.inspectorWidth, ofDividerAt: 0)
+    }
+
     /// The view showing `surface` now, with its appearance, or why it isn't showing.
-    private func check(_ surface: Surface) -> Result<Shown, Failure> {
+    /// Only the wait loop may adjust the inspector. The post-capture check never moves it.
+    private func check(_ surface: Surface, preparing: Bool = false) -> Result<Shown, Failure> {
         func fail(_ problem: String) -> Result<Shown, Failure> { .failure(Failure(description: problem)) }
         guard window.isVisible, let content = window.contentView else { return fail("the main window isn't showing") }
         guard window.contentMinSize == MainContent.minimumSize else {
@@ -577,9 +685,23 @@ struct SnapshotTour {
         guard expected.isSubset(of: found), unexpected.isEmpty else { return fail("showing \(found.sorted()), expected \(expected.sorted())") }
         // A second suggestion on Go modules would have the same marker name.
         guard markers.filter({ Self.cacheMarkers.contains($0.name) }).count <= 1 else { return fail("multiple cache observations showing") }
-        // A scroll view can keep an entire offscreen row mounted.
-        for marker in markers where marker.name == "cleanup-preview-button" || marker.name == "diagnostics-button" || Self.cacheMarkers.contains(marker.name) {
-            guard !marker.bounds.isEmpty, marker.visibleRect.contains(marker.bounds) else { return fail("\(marker.name) isn't fully visible") }
+        var nix = Set<String>()
+        for marker in markers {
+            let name = marker.name
+            if name.hasPrefix("owners-nix-") {
+                guard expected.contains(name), nix.insert(name).inserted else { return fail("unexpected or duplicate \(name)") }
+                if name == "owners-nix-width", marker.bounds.width != Self.inspectorWidth {
+                    if preparing { narrowInspector(marker) }
+                    return fail("inspector width is \(marker.bounds.width), expected \(Self.inspectorWidth)")
+                }
+            } else if name != "cleanup-preview-button", name != "diagnostics-button", !Self.cacheMarkers.contains(name) {
+                continue
+            }
+            // A scroll view can keep an entire offscreen row mounted.
+            guard !marker.bounds.isEmpty, marker.visibleRect.contains(marker.bounds) else {
+                if preparing, name == "owners-nix-filtered" { _ = marker.scrollToVisible(marker.bounds) }
+                return fail("\(name) isn't fully visible")
+            }
         }
         let match = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
         let drawn: String? = match == .darkAqua ? "dark" : match == .aqua ? "light" : nil

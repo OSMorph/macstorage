@@ -7,42 +7,114 @@ public struct NixProvider: Provider {
 
     public init() {}
 
+    public enum RootsResult: Equatable, Sendable {
+        case listing(NixRoots)
+        case unsupportedLocalStore
+    }
+
+    /// One user request. Never retry without the local selector or the print operation.
+    public static func roots(tools: any ToolRunning, home: String) async -> RootsResult {
+        guard !Task.isCancelled,
+              let out = try? await tools.run("nix-store", Rules.nixStoreArguments + ["--gc", "--print-roots"], timeout: .seconds(30)),
+              !Task.isCancelled, !out.timedOut, !out.truncated else { return .listing(.unavailable) }
+        guard out.succeeded else {
+            // Only an explicit rejection of the selector establishes this failure.
+            switch out.stderr.split(separator: "\n", maxSplits: 1).first {
+            case "error: unrecognised flag '--store'", "error: unrecognized flag '--store'",
+                 "error: unknown flag '--store'", "error: don't know how to open Nix store 'auto'":
+                return .unsupportedLocalStore
+            default:
+                return .listing(.unavailable)
+            }
+        }
+        let roots = NixRoots.parse(out.stdout, home: home, incomplete: out.stderr.contains { !$0.isWhitespace })
+        return .listing(Task.isCancelled ? .unavailable : roots)
+    }
+
     public func scan(_ ctx: ScanContext) async -> ProviderResult {
         guard ctx.exists("/nix/store") else {
             return ProviderResult(coverage: [CoverageEntry(area: area, status: .skipped, detail: "Nix isn't installed.")])
         }
-        guard let dead = await ctx.output("nix-store", ["--gc", "--print-dead"], timeout: .seconds(600)) else {
-            return ProviderResult(coverage: [ctx.unavailable("nix-store", area: area, what: "Nix")])
+        return await scanInstalled(ctx) {
+            let generations = ((try? FileManager.default.contentsOfDirectory(atPath: "/nix/var/nix/profiles")) ?? [])
+                .filter { $0.hasPrefix("system-") && $0.hasSuffix("-link") }.count
+            // In a folder on the Data volume only the dead paths are measured.
+            let ownVolume = SystemProvider.isMountPoint("/nix")
+            return (generations, ownVolume, ownVolume ? SystemProvider.spaceUsed("/nix") : nil)
         }
-        let paths = Parse.paths(dead)
+    }
+
+    func scanInstalled(_ ctx: ScanContext, storeInfo: () -> (generations: Int, ownVolume: Bool, volume: Int64?)) async -> ProviderResult {
+        guard let dead = await ctx.output("nix-store", Rules.nixStoreArguments + ["--gc", "--print-dead"], timeout: .seconds(600)) else {
+            let installed = ctx.tools.isInstalled("nix-store")
+            let detail = installed ? "Couldn’t list dead paths in the local Nix store."
+                                   : "Couldn’t check the local Nix store because nix-store wasn’t found."
+            return ProviderResult(coverage: [CoverageEntry(area: area, status: installed ? .failed : .skipped, detail: detail)])
+        }
+        guard let paths = Self.deadPaths(dead) else {
+            return ProviderResult(coverage: [CoverageEntry(area: area, status: .failed,
+                detail: "Couldn’t verify the list of dead paths in the local Nix store.")])
+        }
         var deadBytes: Int64 = 0, unsized = 0
-        for batch in stride(from: 0, to: paths.count, by: 1_000).map({ Array(paths[$0..<min($0 + 1_000, paths.count)]) }) {
-            if let sizes = await ctx.output("nix-store", ["-q", "--size"] + batch, timeout: .seconds(120)) {
-                deadBytes += Parse.nixSizes(sizes)
+        for start in stride(from: 0, to: paths.count, by: 1_000) {
+            let batch = paths[start..<min(start + 1_000, paths.count)]
+            if let sizes = await ctx.output("nix-store", Rules.nixStoreArguments + ["-q", "--size"] + batch, timeout: .seconds(120)),
+               let total = Self.addSizes(sizes, count: batch.count, to: deadBytes) {
+                deadBytes = total
             } else {
                 unsized += batch.count
             }
         }
         // Paths Nix couldn't size make the dead total a lower bound, and the rest unknown.
         let sized = unsized == 0
-        let generations = ((try? FileManager.default.contentsOfDirectory(atPath: "/nix/var/nix/profiles")) ?? [])
-            .filter { $0.hasPrefix("system-") && $0.hasSuffix("-link") }.count
-        // Normally its own APFS volume; installed in a folder on the Data volume, its dead
-        // paths are on the Data volume and the rest isn't measured.
-        let ownVolume = SystemProvider.isMountPoint("/nix")
-        let volume = ownVolume ? SystemProvider.spaceUsed("/nix") : nil
+        let (generations, ownVolume, volume) = storeInfo()
         let facts = [
             Fact(.nixDeadPaths, onDisk: sized ? .bytes(deadBytes) : .atLeast(deadBytes), targets: paths.map { Target($0) }, path: "/nix/store", counts: ["paths": paths.count]),
             Fact(.nixOldGenerations, onDisk: .notMeasured, reclaimable: .notMeasured, counts: ["generations": max(0, generations - 1)]),
             Fact(.nixLive, onDisk: sized ? volume.map { .bytes(max(0, $0 - deadBytes)) } ?? .notMeasured : .notMeasured),
         ]
-        return ProviderResult(owners: [Owner(id: "nix", name: "Nix store", kind: .developerTools, location: ownVolume ? "/nix (its own APFS volume)" : "/nix",
-                                             isOwnVolume: ownVolume, items: facts.map(Rules.item))],
-                              coverage: [CoverageEntry(area: area, status: sized && volume != nil ? .measured : .failed,
-                                                       detail: !sized ? "\(plural(paths.count, "dead path")) found, but Nix couldn't size \(unsized) of them, so the dead total is a lower bound."
-                                                           : !ownVolume ? "\(plural(paths.count, "dead path")) sized; /nix isn't its own volume, so the rest of the store isn't measured."
-                                                           : volume == nil ? "\(plural(paths.count, "dead path")) sized; the /nix volume's size couldn't be read, so the rest of the store isn't measured."
-                                                           : "\(plural(paths.count, "dead path")) sized; old generations not measured yet.")])
+        let count = plural(paths.count, "dead path")
+        let detail: String
+        if !sized {
+            detail = "\(count) found in the local Nix store, but \(unsized) couldn’t be sized. The dead total is a lower bound."
+        } else if !ownVolume {
+            detail = "\(count) sized. The rest of the local Nix store wasn’t measured because /nix isn’t a separate volume."
+        } else if volume == nil {
+            detail = "\(count) sized. Couldn’t read the size of the local Nix volume, so the rest of the store wasn’t measured."
+        } else {
+            detail = "\(count) sized. Old generations weren’t measured."
+        }
+        let owner = Owner(id: "nix", name: "Nix store", kind: .developerTools, location: ownVolume ? "/nix (its own APFS volume)" : "/nix",
+                          isOwnVolume: ownVolume, items: facts.map(Rules.item))
+        return ProviderResult(owners: [owner], coverage: [CoverageEntry(area: area, status: sized && volume != nil ? .measured : .failed, detail: detail)])
+    }
+
+    /// Only empty output means no paths. Validate every LF-delimited row before sizing any batch.
+    private static func deadPaths(_ output: String) -> [String]? {
+        var paths: [String] = [], seen = Set<String>()
+        var rest = output.utf8[...]
+        while !rest.isEmpty {
+            let end = rest.firstIndex(of: 10) ?? rest.endIndex
+            let path = String(decoding: rest[..<end], as: UTF8.self)
+            guard Scrubber.isNixStorePath(path), seen.insert(path).inserted else { return nil }
+            paths.append(path)
+            rest = rest[end...].dropFirst()
+        }
+        return paths
+    }
+
+    /// Accept a whole batch or none of it. Nix prints one unsigned decimal per path.
+    private static func addSizes(_ output: String, count: Int, to previous: Int64) -> Int64? {
+        guard output.utf8.count <= count * 20 else { return nil } // 19 digits and a newline
+        var rows = output.split(separator: "\n", maxSplits: count, omittingEmptySubsequences: false)
+        if rows.last?.isEmpty == true { rows.removeLast() }
+        guard rows.count == count else { return nil }
+        var total = previous
+        for row in rows {
+            guard let bytes = Int64(row), bytes >= 0, String(bytes) == row, bytes <= Int64.max - total else { return nil }
+            total += bytes
+        }
+        return total
     }
 }
 

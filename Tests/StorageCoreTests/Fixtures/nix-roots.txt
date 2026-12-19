@@ -1,0 +1,10 @@
+/nix/var/nix/profiles/system-42-link -> /nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-sample-system-2
+{temp:123} -> /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-sample-tools-1.2
+/Users/USER/Work tree/result -> /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-sample-tools-1.2
+"/Users/USER/Build \"A\"\\out/result" -> /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-sample-tools-1.2
+/nix/var/nix/profiles/per-user/USER/profile-7-link -> /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-sample-tools-1.2
+"/Users/USER/Work tree/result" -> /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-sample-tools-1.2
+/Users/USER/Work tree/result -> /nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-sample-system-2
+/var/example/custom -> /nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-sample-system-2
+{censored} -> /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-sample-tools-1.2
+/var/example/invalid -> /nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-sample-system-2/bin

@@ -264,7 +264,10 @@ public struct Item: Codable, Identifiable, Equatable, Sendable {
     }
 
     /// The app may include this item in a cleanup run without the user picking files.
-    public var isAutomaticCleanup: Bool { tier.isCleanable && action.isAutomatic }
+    public var isAutomaticCleanup: Bool {
+        if kind == .nixDeadPaths && targets.isEmpty { return false }
+        return tier.isCleanable && action.isAutomatic
+    }
 }
 
 /// Who holds the space: a tool, an app, a project group, a personal folder, macOS itself.

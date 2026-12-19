@@ -42,6 +42,14 @@ extension DiagnosticsReview: Equatable {
     nonisolated static func == (lhs: DiagnosticsReview, rhs: DiagnosticsReview) -> Bool { lhs === rhs }
 }
 
+/// Each request owns its bindings, so a departing inspector can't edit the next one.
+@MainActor @Observable
+final class NixRootsCheck {
+    fileprivate(set) var result: (value: NixProvider.RootsResult, checkedAt: Date)?
+    var query = ""
+    var expanded: Set<String> = []
+}
+
 /// Everything the window shows. Every view reads totals from `accounting`, so they agree.
 @MainActor @Observable
 final class AppModel {
@@ -51,6 +59,7 @@ final class AppModel {
             // Even a refreshed list with the same scan date and owner totals is no longer
             // the saved observation. Only a load or a successful save can establish that.
             scanSource = .live
+            cancelNixRoots()
             diagnostics = nil
             cacheChanges = []
             refreshPlan()
@@ -74,9 +83,9 @@ final class AppModel {
     /// True until the saved scan and history have been read at launch.
     private(set) var loading = true
 
-    var section: AppSection = .overview
-    var selectedOwnerID: String?
-    var selectedItemID: String?
+    var section: AppSection = .overview { didSet { if section != oldValue { cancelNixRoots() } } }
+    var selectedOwnerID: String? { didSet { if selectedOwnerID != oldValue { cancelNixRoots() } } }
+    var selectedItemID: String? { didSet { if selectedItemID != oldValue { cancelNixRoots() } } }
     /// The By folder level shown ("~", "~/Library/Caches"). Change it with `openFolder`.
     private(set) var folderPath = "~"
     var selectedFolder: String?
@@ -98,7 +107,12 @@ final class AppModel {
     private(set) var scanning: ScanProgress?
     /// Showing, leaving or replacing any sheet ends a Trash deletion's confirmation, demo
     /// scenarios' included.
-    var sheet: SheetPhase? { didSet { confirmingTrashRunID = nil } }
+    var sheet: SheetPhase? {
+        didSet {
+            confirmingTrashRunID = nil
+            if sheet != nil { cancelNixRoots() }
+        }
+    }
     /// The run whose results show the permanent Trash deletion's confirmation. The deletion
     /// runs only while it's set to the run shown.
     var confirmingTrashRunID: UUID?
@@ -153,12 +167,17 @@ final class AppModel {
         return unsavedRuns.isEmpty
     }
 
-    init(demo: Bool, scenario: Demo.Scenario? = nil, cacheScenario: Demo.CacheScenario? = nil) {
+    init(demo: Bool, scenario: Demo.Scenario? = nil, cacheScenario: Demo.CacheScenario? = nil,
+         nixScenario: Demo.NixScenario? = nil) {
         self.demo = demo
         fullDiskAccess = demo || FullDiskAccess.isGranted
         if demo {
             // The small examples don't need the walkthrough's large target lists.
-            if let cacheScenario {
+            if let nixScenario {
+                self.nixScenario = nixScenario
+                let scan = nixScenario.snapshot
+                load(scan, history: History(scans: [ScanSummary(scan)]))
+            } else if let cacheScenario {
                 let example = Demo.cacheExample(cacheScenario)
                 load(example.snapshot, history: example.history)
             } else if let scenario {
@@ -240,6 +259,7 @@ final class AppModel {
     /// later scans keep showing the previous one until the new one is done.
     func scan() {
         guard !loading, scanning == nil, !savingScan, sheet == nil, !demo else { return }
+        cancelNixRoots()
         diagnostics = nil
         refreshAccess()
         let fda = fullDiskAccess, id = UUID(), stop = StopSignal(), firstScan = snapshot == nil || snapshot?.isPartial == true
@@ -340,6 +360,56 @@ final class AppModel {
         sheet = .diagnostics(DiagnosticsReview(session: diagnostics?.session,
                                                fullDiskAccess: diagnostics?.fullDiskAccess ?? fullDiskAccess,
                                                incomplete: false))
+    }
+
+    // MARK: Direct Nix references
+
+    private(set) var nixRoots: NixRootsCheck?
+    @ObservationIgnored private var nixRootsTask: Task<Void, Never>?
+    @ObservationIgnored private var nixScenario = Demo.NixScenario.roots
+
+    var canCheckNixRoots: Bool {
+        !loading && scanning == nil && !savingScan && sheet == nil && !deletingFromTrash
+            && section == .owners && selectedOwnerID == "nix"
+            && snapshot?.owner("nix")?.items.first(where: { $0.id == selectedItemID })?.kind == .nixLive
+            && (nixRoots == nil || nixRoots?.result != nil)
+    }
+
+    func checkNixRoots() {
+        guard canCheckNixRoots, let snapshot else { return }
+        cancelNixRoots()
+        let check = NixRootsCheck()
+        nixRoots = check
+        if demo {
+            if let listing = nixScenario.listing {
+                check.result = (.listing(listing), snapshot.date.addingTimeInterval(snapshot.scanDuration + 120))
+            }
+            nixScenario = .roots
+            return
+        }
+        nixRootsTask = Task { [weak self] in
+            guard !Task.isCancelled, let tools = await self?.locator(), !Task.isCancelled else { return }
+            let shell = Shell(tools: tools)
+            let recorder = self?.diagnostics.map { RecordingTools(shell, initialSession: $0.session) }
+            let result = await NixProvider.roots(tools: recorder ?? shell, home: NSHomeDirectory())
+            let session = await offload { recorder?.finish() }
+            // Replacing the snapshot or leaving the item retires the check, even when
+            // the next scan's date and selection are identical.
+            guard let self, !Task.isCancelled, nixRoots === check else { return }
+            nixRootsTask = nil
+            if let session { diagnostics?.session = session }
+            check.result = (result, Date())
+        }
+    }
+
+    func cancelNixRoots() {
+        guard let check = nixRoots else { return }
+        nixRoots = nil
+        nixRootsTask?.cancel()
+        nixRootsTask = nil
+        check.result = nil
+        check.query = ""
+        check.expanded = []
     }
 
     /// Cleanup only runs from a recent, complete scan: targets from an old one may be stale,

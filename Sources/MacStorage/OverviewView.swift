@@ -64,32 +64,32 @@ struct DiskBar: View {
 
     var body: some View {
         // Scaled to the disk's capacity; the segments add up to it.
-        let segments: [(String, Int64, Color)] = accounting.diskSegments.filter { $0.bytes > 0 || $0.kind != nil }.map { s in
-            (s.id == "unattributed" && snapshot.isPartial ? "Not scanned or attributed yet" : s.label, s.bytes,
+        let segments: [(String, DiskSegment, Color)] = accounting.diskSegments.filter { $0.bytes > 0 || $0.kind != nil }.map { s in
+            (s.id == "unattributed" && snapshot.isPartial ? "Not scanned or attributed yet" : s.label, s,
              s.kind?.color ?? (s.id == "free" ? .clear : s.id == "other" ? .secondary.opacity(0.2) : .secondary.opacity(0.4)))
         }
-        let total = Double(max(snapshot.disk.total, segments.map(\.1).reduce(0, +)))
+        let total = max(Double(snapshot.disk.total), segments.reduce(0.0) { $0 + Double($1.1.bytes) })
         VStack(alignment: .leading, spacing: 8) {
             GeometryReader { geo in
                 HStack(spacing: 2) {
                     ForEach(segments, id: \.0) { name, value, color in
                         RoundedRectangle(cornerRadius: 3).fill(color)
                             .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(.quaternary, lineWidth: color == .clear ? 1 : 0))
-                            .frame(width: max(0, geo.size.width * Double(value) / max(total, 1) - 2))
-                            .help("\(name): \(formatBytes(value))")
+                            .frame(width: max(0, geo.size.width * Double(value.bytes) / max(total, 1) - 2))
+                            .help("\(name): \(value.bytesText)")
                     }
                 }
             }
             .frame(height: 28)
             .accessibilityElement()
-            .accessibilityLabel("Disk usage: " + segments.map { "\($0.0) \(formatBytes($0.1))" }.joined(separator: ", "))
+            .accessibilityLabel("Disk usage: " + segments.map { "\($0.0) \($0.1.bytesText)" }.joined(separator: ", "))
             // Wraps at narrow widths instead of clipping.
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 210), alignment: .leading)], alignment: .leading, spacing: 6) {
                 ForEach(segments, id: \.0) { name, value, color in
                     HStack(spacing: 5) {
                         RoundedRectangle(cornerRadius: 2).fill(color).overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(.quaternary)).frame(width: 10, height: 10)
                         Text(name).foregroundStyle(.secondary)
-                        Text(formatBytes(value)).fontWeight(.semibold).monospacedDigit()
+                        Text(value.bytesText).fontWeight(.semibold).monospacedDigit()
                     }
                 }
             }
@@ -134,17 +134,16 @@ struct TierTile: View {
         let userRun = accounting.userRunItems(tier: tier).count
         let unmeasured = accounting.unmeasuredCount(tier: tier)
         // Lead with the largest destination; the others follow, never added to it.
-        let order = Destination.allCases.sorted { r[$0] != r[$1] ? r[$0] > r[$1] : Destination.allCases.firstIndex(of: $0)! < Destination.allCases.firstIndex(of: $1)! }
+        let order = r.visibleDestinations.sorted { r[$0] > r[$1] }
         let phrase: [Destination: String] = [.mac: "by Mac tools", .trash: "to move to the Trash", .containerDisk: "inside container VMs"]
-        let bound = { (d: Destination) in r.boundPrefix(d) + formatBytes(r[d]) }
         let extras = (userRun > 0 ? " \(plural(userRun, "item")) you run yourself." : "") + (unmeasured > 0 ? " \(unmeasured) not measured yet." : "")
-        if r.byDestination.values.allSatisfy({ $0 == 0 }) {
-            Tile(title: { TierBadge(tier: tier) }, value: "Nothing", unit: "for the app to clean", note: "No item in this tier is left for a cleanup." + extras)
-        } else {
-            Tile(title: { TierBadge(tier: tier) }, value: bound(order[0]), unit: phrase[order[0]]!,
-                 secondary: r[order[1]] > 0 ? "+ \(bound(order[1])) \(phrase[order[1]]!)" : nil,
-                 note: (r[order[2]] > 0 ? "+ \(bound(order[2])) \(phrase[order[2]]!)." : "") + extras,
+        if let first = order.first ?? Destination.allCases.first(where: { r.byDestination[$0] != nil }) {
+            Tile(title: { TierBadge(tier: tier) }, value: r.text(first), unit: phrase[first]!,
+                 secondary: order.count > 1 ? "+ \(r.text(order[1])) \(phrase[order[1]]!)" : nil,
+                 note: (order.count > 2 ? "+ \(r.text(order[2])) \(phrase[order[2]]!)." : "") + extras,
                  link: action.map { ("Review cleanup", $0) })
+        } else {
+            Tile(title: { TierBadge(tier: tier) }, value: "Nothing", unit: "for the app to clean", note: "No item in this tier is left for a cleanup." + extras)
         }
     }
 }
@@ -166,7 +165,7 @@ struct OwnerRanking: View {
             TableColumn("Kind") { o in Text(o.kind.label).foregroundStyle(.secondary) }.width(130)
             TableColumn("On disk") { o in MeasureText(measure: o.onDiskMeasure) }.width(80)
             TableColumn("") { o in
-                let r = min(o.hostOnDisk, accounting.reclaimable(owner: o).onHost)
+                let r = min(o.hostOnDisk, accounting.reclaimable(owner: o).onHost ?? o.hostOnDisk)
                 GeometryReader { g in
                     HStack(spacing: 1) {
                         Rectangle().fill(o.kind.color).frame(width: g.size.width * Double(r) / maxValue)

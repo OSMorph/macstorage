@@ -47,3 +47,13 @@ sheet-diagnostics
 diagnostics-redacted
 diagnostics-no-scan
 diagnostics-save-error
+
+# R4 direct Nix references
+owners-nix-roots
+owners-nix-filtered
+owners-nix-no-match
+owners-nix-checking
+owners-nix-partial
+owners-nix-failed
+owners-nix-empty
+owners-nix-rescan

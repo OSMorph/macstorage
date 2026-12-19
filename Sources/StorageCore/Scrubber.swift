@@ -291,11 +291,16 @@ public final class Scrubber {
 // MARK: - Diagnostics
 
 extension Scrubber {
+    package static func isNixStorePath(_ path: String) -> Bool {
+        NixAliases.components(path) != nil
+    }
+
     /// Only ordinal placeholders leave this session. Process-seeded lookup keys avoid
     /// retaining names, store hashes or slices backed by the original tool output.
     struct NixAliases: Sendable {
         private var hashes: [Int: Int] = [:]
         private var packages: [Int: Int] = [:]
+        private var links: [Int: Int] = [:]
         static let pathBytes = 45...255 // /nix/store/, 32 hash characters, a dash and 1...211 name bytes
         private static let alphabet = Set("0123456789abcdfghijklmnpqrsvwxyz".utf8)
         private static let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-._?=".utf8)
@@ -321,6 +326,25 @@ extension Scrubber {
             hashes[hashKey] = number
             packages[nameKey] = package
             return alias
+        }
+
+        mutating func replaceRoot(_ pair: (link: String, target: String), quoted: Bool, fitting limit: Int) -> String? {
+            // Swift String equality would merge distinct filesystem spellings. Keep only a byte-based key.
+            let bytes = Array(pair.link.utf8)
+            let key = bytes.hashValue
+            let number = links[key] ?? links.count + 1
+            // Synthetic transient numbers are outside the PID range.
+            var link = bytes.first == UInt8(ascii: "/") ? "/root-\(number)" : "{temp:\(10_000_000_000 + number)}"
+            if quoted {
+                if bytes.contains(UInt8(ascii: "\"")) { link += "\\\"" }
+                if bytes.contains(UInt8(ascii: "\\")) { link += "\\\\" }
+                link = "\"\(link)\""
+            }
+            let prefix = link + " -> "
+            guard let parts = Self.components(pair.target),
+                  let target = replace(parts, fitting: limit - prefix.utf8.count) else { return nil }
+            links[key] = number
+            return prefix + target
         }
     }
 

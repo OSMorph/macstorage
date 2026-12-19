@@ -1,13 +1,14 @@
 import StorageCore
 import Synchronization
 
-/// Wrap the runner for one scan only. The base runner remains available for cleanup and rechecks.
+/// One scan or one roots request seeded with a copy of the current scan's sanitized checks.
 public final class RecordingTools: ToolRunning {
     private let base: any ToolRunning
-    private let session = Mutex<Diagnostics.Session?>(Diagnostics.Session())
+    private let session: Mutex<Diagnostics.Session?>
 
-    public init(_ base: any ToolRunning) {
+    public init(_ base: any ToolRunning, initialSession: Diagnostics.Session = .init()) {
         self.base = base
+        session = Mutex(initialSession)
     }
 
     public var cacheSettings: [String: String] { base.cacheSettings }

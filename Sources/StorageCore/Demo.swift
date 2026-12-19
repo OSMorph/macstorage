@@ -14,6 +14,7 @@ public enum Demo {
         while s.count < len { x = x &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407; s += String(x >> 33, radix: 36) }
         return String(s.prefix(len))
     }
+    private static func nixHash(_ i: Int) -> String { String(format: "%032ld", i) }
 
     public static let scanDate = Date(timeIntervalSince1970: 1_795_000_000)
 
@@ -22,9 +23,9 @@ public enum Demo {
         let paths = ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-sample-tools-1.0",
                      "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-sample-library-2.0"]
         var session = Diagnostics.Session()
-        session.record("nix-store", ["--gc", "--print-dead"], status: .exit(0), elapsed: .seconds(12),
+        session.record("nix-store", Rules.nixStoreArguments + ["--gc", "--print-dead"], status: .exit(0), elapsed: .seconds(12),
                        stdout: paths.joined(separator: "\n") + "\n")
-        session.record("nix-store", ["-q", "--size"] + paths, status: .exit(0), elapsed: .seconds(4),
+        session.record("nix-store", Rules.nixStoreArguments + ["-q", "--size"] + paths, status: .exit(0), elapsed: .seconds(4),
                        stdout: "12582912\n4194304\n")
         session.record("go", ["env", "GOCACHE"], status: .exit(0), elapsed: .milliseconds(18),
                        stdout: "/Users/USER/Library/Caches/go-build\n")
@@ -48,7 +49,7 @@ public enum Demo {
                 ]),
             ]),
             owner("nix", "Nix store", .developerTools, "/nix (its own APFS volume)", ownVolume: true, [
-                Fact(.nixDeadPaths, onDisk: .bytes(gb(16.7)), targets: list(30_496, { "/nix/store/\(hex($0))-\(pkgs[$0 % pkgs.count])-1.\($0 % 13)" }, bytes: gb(16.7)), counts: ["paths": 30_496]),
+                Fact(.nixDeadPaths, onDisk: .bytes(gb(16.7)), targets: list(30_496, { "/nix/store/\(nixHash($0))-\(pkgs[$0 % pkgs.count])-1.\($0 % 13)" }, bytes: gb(16.7)), counts: ["paths": 30_496]),
                 Fact(.nixOldGenerations, onDisk: .notMeasured, reclaimable: .notMeasured, counts: ["generations": 34]),
                 Fact(.nixLive, onDisk: .bytes(gb(98))),
             ]),
@@ -143,6 +144,34 @@ public enum Demo {
                             : i == 5 ? [ScanEvent(ownerID: "docker", text: "Pruned in a cleanup")] : [])
         }
         return History(scans: scans)
+    }
+
+    // MARK: Direct Nix references
+
+    public enum NixScenario: Sendable {
+        case roots, checking, partial, failed, empty, rescan
+
+        public var snapshot: Snapshot {
+            var scan = Demo.exampleSnapshot()
+            if self == .rescan, let owner = scan.owners.firstIndex(where: { $0.id == "nix" }),
+               let item = scan.owners[owner].items.firstIndex(where: { $0.kind == .nixDeadPaths }) {
+                scan.owners[owner].items[item].action = .runOnTargets(Command("nix-store", ["--delete"]), .mac)
+            }
+            return scan.migrated()
+        }
+
+        /// The tour can hold a check open until navigation cancels it, without racing a timer.
+        public var listing: NixRoots? {
+            if self == .checking { return nil }
+            if self == .failed { return .unavailable }
+            let rows = """
+            /nix/var/nix/profiles/per-user/USER/profile-7-link -> /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-sample-tools-1.2
+            "/Users/USER/Work tree/result" -> /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-sample-tools-1.2
+            /nix/var/nix/profiles/system-42-link -> /nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-sample-system-2
+            """
+            let output = self == .partial ? rows + "\n{censored}" : rows
+            return NixRoots.parse(self == .empty ? "" : output, home: "/Users/USER")
+        }
     }
 
     // MARK: Cache history
@@ -251,7 +280,7 @@ public enum Demo {
                 Fact(.goBuildCache, onDisk: .bytes(tenths(20)), targets: list(4, { "~/Library/Caches/go-build/\(hex($0 + 9000, 2))" }, bytes: tenths(20)), root: "~/Library/Caches/go-build"),
             ]),
             owner("nix", "Nix store", .developerTools, "/nix (its own APFS volume)", ownVolume: true, [
-                Fact(.nixDeadPaths, onDisk: .bytes(tenths(34)), targets: list(3, { "/nix/store/\(hex($0 + 9100))-sample-1.\($0)" }, bytes: tenths(34)), counts: ["paths": 3]),
+                Fact(.nixDeadPaths, onDisk: .bytes(tenths(34)), targets: list(3, { "/nix/store/\(nixHash($0 + 91_000))-sample-1.\($0)" }, bytes: tenths(34)), counts: ["paths": 3]),
                 Fact(.nixLive, onDisk: .bytes(tenths(400))),
             ]),
             owner("chat", "Chat app", .apps, "~/Library/Caches/com.example.chat", [

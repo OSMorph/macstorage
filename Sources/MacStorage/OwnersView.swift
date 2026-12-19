@@ -15,7 +15,7 @@ struct OwnersView: View {
                         ItemTable(model: model, owner: owner, accounting: acc)
                     } else {
                         Treemap(nodes: s.owners.map { o in
-                            TreemapNode(id: o.id, label: o.name, value: Double(o.hostOnDisk), reclaimable: Double(min(o.hostOnDisk, acc.reclaimable(owner: o).onHost)), color: o.kind.color)
+                            TreemapNode(id: o.id, label: o.name, value: Double(o.hostOnDisk), reclaimable: Double(min(o.hostOnDisk, acc.reclaimable(owner: o).onHost ?? o.hostOnDisk)), color: o.kind.color)
                         }, selected: nil) { model.show(owner: $0) }
                         .frame(height: 300)
                         OwnerTable(model: model, snapshot: s, accounting: acc)
@@ -25,6 +25,11 @@ struct OwnersView: View {
                 .frame(minWidth: 480)
                 Inspector(model: model, snapshot: s, accounting: acc)
                     .frame(minWidth: 300, idealWidth: 340, maxWidth: 420)
+                    .background {
+                        if SnapshotTour.isActive, let check = model.nixRoots, !check.query.isEmpty, !check.expanded.isEmpty {
+                            Color.clear.snapshotMarker("owners-nix-width")
+                        }
+                    }
             }
         }
     }
@@ -127,7 +132,7 @@ struct Inspector: View {
                     }
                 } else {
                     Text("All owners").font(.title3.weight(.semibold))
-                    Text("\(plural(snapshot.owners.count, "owner")) · \(formatBytes(snapshot.owners.map(\.hostOnDisk).reduce(0, +))) attributed").foregroundStyle(.secondary)
+                    Text("\(plural(snapshot.owners.count, "owner")) · \(accounting.attributedText) attributed").foregroundStyle(.secondary)
                     Callout("Pick an owner in the map or the list (Return opens it) to see what it's made of, the recommendation, and the exact command or action.")
                     let unattributed = formatBytes(accounting.unattributedOnDisk)
                     let otherVolumes = snapshot.disk.dataVolumeUsed == nil ? " It includes other volumes: this scan didn't measure the Data volume." : ""
@@ -150,6 +155,11 @@ struct Inspector: View {
     private func details(_ owner: Owner, _ item: Item) -> some View {
         Text(item.name).font(.title3.weight(.semibold))
         Text("\(owner.name) · \(owner.kind.label)").foregroundStyle(.secondary)
+        let retired = item.kind == .nixDeadPaths && !item.action.isLocalNixDelete
+        if retired {
+            Text(Rules.nixRescanMessage).fixedSize(horizontal: false, vertical: true)
+                .snapshotMarker("owners-nix-rescan")
+        }
         if let runID = model.cleaned[item.id] {
             Callout("Cleaned since this scan. The on-disk size shown is from the scan before the cleanup; scan again to re-measure.") {
                 Button("View its receipt") { model.section = .history; model.openRunID = runID }.buttonStyle(.link)
@@ -166,8 +176,17 @@ struct Inspector: View {
                 SizeBox(value: reclaimValue(item), caption: reclaimCaption(item))
             }
             CacheSuggestion(model: model, itemID: item.id, marker: "owner-growth")
-            Text(item.explanation).fixedSize(horizontal: false, vertical: true)
+            if !retired { Text(item.explanation).fixedSize(horizontal: false, vertical: true) }
             if let basis = item.basis { Text(basis).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            if owner.id == "nix", item.kind == .nixLive {
+                Divider()
+                Text(Rules.nixRootsExplanation).fixedSize(horizontal: false, vertical: true)
+                if let check = model.nixRoots {
+                    NixRootsInspector(model: model, check: check)
+                } else {
+                    Button("Show Nix roots", action: model.checkNixRoots).disabled(!model.canCheckNixRoots)
+                }
+            }
             ActionBox(item: item)
             if item.action == .pickToTrash {
                 PickerList(model: model, item: item)
@@ -214,6 +233,126 @@ struct Inspector: View {
     }
 }
 
+private struct NixRootsInspector: View {
+    let model: AppModel
+    @Bindable var check: NixRootsCheck
+
+    var body: some View {
+        if let result = check.result {
+            let failed = result.value == .unsupportedLocalStore || result.value == .listing(.unavailable)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Kept by Nix roots").font(.headline).accessibilityAddTraits(.isHeader)
+                        Text("Checked at \(result.checkedAt.formatted(date: .omitted, time: .shortened))")
+                            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(failed ? "Retry" : "Check again", action: model.checkNixRoots)
+                        .disabled(!model.canCheckNixRoots)
+                }
+                switch result.value {
+                case .unsupportedLocalStore:
+                    Text("Couldn’t open the local Nix store.")
+                case .listing(let roots):
+                    switch roots.status {
+                    case .unavailable:
+                        Text("Couldn’t list Nix roots. Your scan results haven’t changed.")
+                            .snapshotMarker("owners-nix-failed")
+                    case .empty:
+                        Text("Nix reported no roots").snapshotMarker("owners-nix-empty")
+                    case .complete, .partial:
+                        references(roots)
+                    }
+                }
+            }
+        } else {
+            HStack {
+                ProgressView().controlSize(.small)
+                Text("Checking Nix roots…")
+                Spacer()
+                Button("Cancel", action: model.cancelNixRoots)
+            }
+            .snapshotMarker("owners-nix-checking")
+        }
+    }
+
+    private func references(_ roots: NixRoots) -> some View {
+        let groups = roots.filtered(check.query)
+        return LazyVStack(alignment: .leading, spacing: 8, pinnedViews: [.sectionHeaders]) {
+            Section {
+                if groups.isEmpty {
+                    Text("No matching references").snapshotMarker("owners-nix-no-match")
+                }
+                ForEach(groups) { group in
+                    NixRootGroup(group: group, check: check,
+                                 firstComplete: roots.status == .complete && group.id == groups.first?.id)
+                }
+            } header: {
+                VStack(alignment: .leading, spacing: 6) {
+                    if roots.status == .partial {
+                        Text("Some references couldn’t be read. Showing the ones Nix reported clearly.")
+                            .fixedSize(horizontal: false, vertical: true).snapshotMarker("owners-nix-partial")
+                    }
+                    Text(Rules.nixRootsCaveat).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    TextField("Filter by root or store path", text: $check.query).textFieldStyle(.roundedBorder)
+                }
+                .padding(.vertical, 4).background(Color(nsColor: .windowBackgroundColor))
+            }
+        }
+    }
+}
+
+private struct NixRootGroup: View {
+    let group: NixRoots.Group
+    let check: NixRootsCheck
+    let firstComplete: Bool
+
+    var body: some View {
+        DisclosureGroup(isExpanded: Binding(
+            get: { check.expanded.contains(group.id) },
+            set: { if $0 { check.expanded.insert(group.id) } else { check.expanded.remove(group.id) } }
+        )) {
+            LazyVStack(alignment: .leading, spacing: 6) {
+                path("Store path", group.target)
+                ForEach(group.roots) { root in path(root.kind.rawValue, root.link) }
+            }
+            .background {
+                if SnapshotTour.isActive, firstComplete, !check.query.isEmpty, check.expanded.contains(group.id) {
+                    Color.clear.snapshotMarker("owners-nix-filtered")
+                }
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: group.title).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                Text(plural(group.directReferences, "direct reference")).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                if !check.expanded.contains(group.id) {
+                    ForEach(group.roots.prefix(2)) { root in
+                        HStack(spacing: 6) {
+                            Text(root.kind.rawValue).foregroundStyle(.secondary).fixedSize()
+                            Text(verbatim: root.link).lineLimit(1).truncationMode(.middle)
+                        }.font(.caption)
+                    }
+                }
+            }
+            .background {
+                if SnapshotTour.isActive, firstComplete, check.query.isEmpty, group.directReferences > 1 {
+                    Color.clear.snapshotMarker("owners-nix-roots")
+                }
+            }
+        }
+    }
+
+    private func path(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(verbatim: value).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 struct CacheSuggestion: View {
     let model: AppModel
     let itemID: String
@@ -240,7 +379,9 @@ struct ActionBox: View {
     var body: some View {
         switch item.action {
         case .runOnTargets(let c, _):
-            command("When you run cleanup, the app runs:", c.display(targets: item.targets.count, unit: item.targetUnit))
+            if item.kind != .nixDeadPaths || !item.targets.isEmpty {
+                command("When you run cleanup, the app runs:", c.display(targets: item.targets.count, unit: item.targetUnit))
+            }
         case .runAfterRecheck(let c, _):
             command("When you run cleanup, the app runs:", c.display())
             Text("Only if a fresh listing still matches the \(plural(item.targets.count, item.targetUnit)) below.").font(.caption).foregroundStyle(.secondary)

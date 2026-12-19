@@ -106,9 +106,9 @@ struct ReclaimableText: View {
         case .bytes(let r):
             // Never added together: each destination is its own figure.
             HStack(spacing: 6) {
-                ForEach(Destination.allCases.filter { r[$0] > 0 }, id: \.self) { d in
+                ForEach(r.visibleDestinations, id: \.self) { d in
                     HStack(spacing: 2) {
-                        Text(r.boundPrefix(d) + formatBytes(r[d])).monospacedDigit()
+                        Text(r.text(d)).monospacedDigit()
                         Text(d.shortLabel).font(.caption2).foregroundStyle(.secondary)
                     }
                 }
@@ -131,6 +131,12 @@ struct TreemapNode: Identifiable {
     var color: Color
     /// How many entries the cell stands for (more than one for a "smaller" cell).
     var count = 1
+
+    // Double rounds Int64.max up to 2^63. Only a folded cell can exceed a single reading.
+    func sizeText(_ size: Double) -> String {
+        if let bytes = Int64(exactly: size) { return formatBytes(bytes) }
+        return (count > 1 ? "≥ " : "") + formatBytes(.max)
+    }
 }
 
 /// A squarified treemap. Cells are buttons with their own accessibility labels; slivers
@@ -150,14 +156,14 @@ struct Treemap: View {
                             // Not a control: the small entries are in the table below.
                             CellView(node: cell.node, size: cell.rect.size, isSelected: false)
                                 .help("\(cell.node.label): each is listed in the table below.")
-                                .accessibilityLabel("\(cell.node.label), \(formatBytes(Int64(cell.node.value))) together, listed in the table below")
+                                .accessibilityLabel("\(cell.node.label), \(cell.node.sizeText(cell.node.value)) together, listed in the table below")
                         } else {
                             Button { onSelect(cell.node.id) } label: {
                                 CellView(node: cell.node, size: cell.rect.size, isSelected: cell.node.id == selected)
                             }
                             .buttonStyle(.plain)
-                            .help("\(cell.node.label): \(formatBytes(Int64(cell.node.value)))")
-                            .accessibilityLabel("\(cell.node.label), \(formatBytes(Int64(cell.node.value)))" + (cell.node.reclaimable > 0 ? ", \(formatBytes(Int64(cell.node.reclaimable))) reclaimable on your Mac" : ""))
+                            .help("\(cell.node.label): \(cell.node.sizeText(cell.node.value))")
+                            .accessibilityLabel("\(cell.node.label), \(cell.node.sizeText(cell.node.value))" + (cell.node.reclaimable > 0 ? ", \(cell.node.sizeText(cell.node.reclaimable)) reclaimable on your Mac" : ""))
                             .accessibilityAddTraits(cell.node.id == selected ? .isSelected : [])
                         }
                     }
@@ -203,6 +209,7 @@ struct Treemap: View {
             return max(side * side * mx / (s * s), s * s / (side * side * mn))
         }
         func place(_ r: [(TreemapNode, Double)]) {
+            guard free.width > 0, free.height > 0 else { return }
             let s = r.map(\.1).reduce(0, +)
             if free.width >= free.height {
                 let w = s / free.height
@@ -242,7 +249,7 @@ struct Treemap: View {
                 if size.width > 74, size.height > 40 {
                     VStack(alignment: .leading, spacing: 0) {
                         Text(node.label).fontWeight(.semibold).lineLimit(1)
-                        Text(formatBytes(Int64(node.value))).font(.caption).monospacedDigit()
+                        Text(node.sizeText(node.value)).font(.caption).monospacedDigit()
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 6).padding(.vertical, 2)

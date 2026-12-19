@@ -3,21 +3,27 @@ import StorageCore
 @testable import StorageMac
 import XCTest
 
+private let nixPathPrefix = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-"
+
 /// Runs no tools: answers from a script, records every call.
 final class FakeTools: ToolRunning, @unchecked Sendable {
     private let lock = NSLock()
     private var answers: [(String) throws -> ToolOutput?]
-    private(set) var calls: [String] = []
+    private var recorded: [(argv: [String], timeout: Duration)] = []
+    var invocations: [(argv: [String], timeout: Duration)] { lock.withLock { recorded } }
+    var calls: [String] { invocations.map { $0.argv.joined(separator: " ") } }
+    let lookups = Events()
 
     /// An answer that throws stands for a tool that couldn't be started.
     init(_ answers: [(String) throws -> ToolOutput?] = []) { self.answers = answers }
 
-    func isInstalled(_ tool: String) -> Bool { true }
+    func isInstalled(_ tool: String) -> Bool { lookups.add(tool); return true }
 
     func run(_ tool: String, _ arguments: [String], timeout: Duration) async throws -> ToolOutput {
-        let line = ([tool] + arguments).joined(separator: " ")
+        let argv = [tool] + arguments
         return try lock.withLock {
-            calls.append(line)
+            recorded.append((argv, timeout))
+            let line = argv.joined(separator: " ")
             // Scripted answers can record an event. Evaluate each at most once.
             for answer in answers {
                 if let output = try answer(line) { return output }
@@ -316,37 +322,131 @@ final class CleanupSafetyTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: path))
     }
 
+    func nixStep(_ targets: [Target]) -> CleanupStep {
+        let item = Rules.item(Fact(.nixDeadPaths, onDisk: .bytes(1), targets: targets))
+        return CleanupStep(item: item, ownerName: "Nix", approvedTargets: targets, expectedBytes: 1, destination: .mac)
+    }
+
+    func testStaleOrMismatchedNixApprovalsAreSkippedBeforeAnyToolRuns() async {
+        let tools = FakeTools()
+        let local = Command("nix-store", ["--store", "auto", "--delete"])
+        let actions: [Action] = [
+            .runOnTargets(Command("nix-store", ["--delete"]), .mac),
+            .runOnTargets(Command("nix-store", ["--store", "other", "--delete"]), .mac),
+            .runOnTargets(Command("nix-store", local.arguments + ["--ignore-liveness"]), .mac),
+            .runOnTargets(Command("go", ["clean"]), .mac),
+            .runOnTargets(local, .containerDisk), .runAfterRecheck(local, .mac), .none,
+        ]
+        let targets = [Target(nixPathPrefix + "approved")]
+        var wrongDestination = nixStep(targets)
+        wrongDestination.destination = .trash
+        let mismatches = [
+            wrongDestination, nixStep(targets + [Target("--store"), Target("other")]),
+            step(targets, action: .runOnTargets(local, .mac), kind: .goBuildCache),
+            step(targets, action: .runOnTargets(Command("./nix-store", ["--delete"]), .mac), kind: .goBuildCache),
+        ]
+        for old in actions.map({ step(targets, action: $0, kind: .nixDeadPaths) }) + mismatches {
+            let result = await executor(tools).perform(old, previewTime: .now)
+            XCTAssertEqual(result.step, old)
+            XCTAssertEqual(result.outcome, .skipped(reason: Rules.nixRescanMessage))
+            XCTAssertTrue(result.executed.isEmpty)
+        }
+        XCTAssertTrue(tools.calls.isEmpty)
+        XCTAssertTrue(tools.lookups.all.isEmpty)
+    }
+
+    func testNixRequiresTheCompleteOrderedApprovalBeforeBatchOne() async {
+        let targets = (0...500).map { Target(nixPathPrefix + "t\($0)") }
+        let original = nixStep(targets)
+        var incomplete = original
+        incomplete.item.targetsComplete = false
+        var rejected = [incomplete, nixStep([])]
+        for tier in Tier.allCases where tier != .safe {
+            var step = original
+            step.item.tier = tier
+            rejected.append(step)
+        }
+        let other = Target(nixPathPrefix + "other")
+        let firstBatch = Array(targets.prefix(500))
+        for changed in [[], firstBatch, firstBatch + [other], targets + [other], Array(targets.reversed())] {
+            var step = original
+            step.approvedTargets = changed
+            rejected.append(step)
+        }
+        var changedBytes = original
+        changedBytes.approvedTargets[500].bytes = 1
+        rejected.append(changedBytes)
+        // Swift considers the Kelvin sign and ASCII K equal, but the reviewed path bytes differ.
+        var changedSpelling = nixStep([Target(nixPathPrefix + "\u{212A}")])
+        changedSpelling.approvedTargets = [Target(nixPathPrefix + "K")]
+        rejected.append(changedSpelling)
+        for bad in [targets[0].id, "--ignore-liveness", "/Users/USER/result", "relative", nixPathPrefix + "pkg/bin",
+                    nixPathPrefix + "pkg -> " + other.id, "/nix/store/short-name", nixPathPrefix + "pkg\n"] {
+            rejected.append(nixStep(firstBatch + [Target(bad)]))
+        }
+        let tools = FakeTools()
+        for step in rejected {
+            let result = await executor(tools).perform(step, previewTime: .now)
+            XCTAssertEqual(result.outcome, .skipped(reason: Rules.nixRescanMessage))
+            XCTAssertTrue(result.executed.isEmpty)
+        }
+        XCTAssertTrue(tools.calls.isEmpty)
+        XCTAssertTrue(tools.lookups.all.isEmpty)
+    }
+
+    func testDemoNixPreviewsRunInApprovedOrder() async throws {
+        for (scan, count, batches) in [(Demo.snapshot(), 30_496, 61), (Demo.exampleSnapshot(), 3, 1)] {
+            let item = try XCTUnwrap(scan.owner("nix")?.items.first { $0.kind == .nixDeadPaths })
+            let plan = CleanupPlan(snapshot: scan, selected: [item.id], picks: [:], previewTime: scan.date)
+            let step = try XCTUnwrap(plan.steps.first)
+            XCTAssertEqual(step.approvedTargets.count, count)
+            XCTAssertTrue(step.approvedTargets.elementsEqual(item.targets))
+
+            let tools = FakeTools()
+            let result = await executor(tools).perform(step, previewTime: plan.previewTime)
+            XCTAssertTrue(result.outcome.isDone, "\(result.outcome)")
+            XCTAssertEqual(tools.invocations.count, batches)
+            for (index, call) in tools.invocations.enumerated() {
+                let batch = step.approvedTargets.dropFirst(index * 500).prefix(500)
+                XCTAssertTrue(call.argv.elementsEqual(["nix-store", "--store", "auto", "--delete"] + batch.map(\.id)), "Batch \(index + 1)")
+            }
+        }
+    }
+
     func testAFailedBatchAfterEarlierOnesIsPartialAndKeepsWhatRan() async {
-        let tools = FakeTools([{ $0.contains("t500") ? ToolOutput(status: 1, stdout: "", stderr: "error: path is alive") : nil }])
-        let targets = (0..<700).map { Target("t\($0)") }
-        let result = await executor(tools).perform(step(targets, action: .runOnTargets(Command("nix-store", ["--delete"]), .mac), kind: .nixDeadPaths), previewTime: .now)
+        let tools = FakeTools([{ $0.contains("t199 ") ? ToolOutput(status: 1, stdout: "", stderr: "error: path is alive") : nil }])
+        let targets = (0..<700).reversed().map { Target(nixPathPrefix + "t\($0)") }
+        let result = await executor(tools).perform(nixStep(targets), previewTime: .now)
         guard case .partial(_, let problems) = result.outcome else { return XCTFail("\(result.outcome)") }
         XCTAssertEqual(problems, ["Batch 2 of 2: error: path is alive"])
-        XCTAssertEqual(result.executed.count, 2, "the failed invocation is recorded too")
-        XCTAssertTrue(result.executed[1].hasSuffix("[failed: error: path is alive]"))
+        let prefix = ["nix-store", "--store", "auto", "--delete"]
+        let first = prefix + targets.prefix(500).map(\.id), last = prefix + targets.dropFirst(500).map(\.id)
+        XCTAssertEqual(tools.invocations.map(\.argv), [first, last])
+        XCTAssertEqual(result.executed, [first.joined(separator: " "), last.joined(separator: " ") + "   [failed: error: path is alive]"])
     }
 
     func testAFailedFirstInvocationIsStillRecordedAsRun() async {
         let tools = FakeTools([{ $0.hasPrefix("nix-store") ? ToolOutput(status: 1, stdout: "", stderr: "error: cannot delete path 'b' since it is still alive") : nil }])
-        let result = await executor(tools).perform(step([Target("a"), Target("b")], action: .runOnTargets(Command("nix-store", ["--delete"]), .mac), kind: .nixDeadPaths), previewTime: .now)
+        let targets = [Target(nixPathPrefix + "a"), Target(nixPathPrefix + "b")]
+        let result = await executor(tools).perform(nixStep(targets), previewTime: .now)
         guard case .failed(let error) = result.outcome else { return XCTFail("\(result.outcome)") }
         XCTAssertEqual(error, "error: cannot delete path 'b' since it is still alive\nThe tool may have removed some targets before it failed. Scan again to see what's left.")
-        XCTAssertEqual(result.executed, ["nix-store --delete a b   [failed: error: cannot delete path 'b' since it is still alive]"])
+        XCTAssertEqual(result.executed, ["nix-store --store auto --delete \(targets[0].id) \(targets[1].id)   [failed: error: cannot delete path 'b' since it is still alive]"])
     }
 
     func testTheRunIsJournaledBeforeEachStep() async {
-        let journal = Journal()
-        var plan = CleanupPlan(snapshot: Demo.snapshot(), selected: [], picks: [:])
-        plan.steps = [step([Target("x")], action: .runOnTargets(Command("nix-store", ["--delete"]), .mac), kind: .nixDeadPaths)]
-        _ = await executor().run(plan, stop: StopSignal(), journal: { journal.add($0); return true })
+        let journal = Journal(), tools = FakeTools()
+        let approved = nixStep([Target(nixPathPrefix + "x")])
+        let run = await executor(tools).run(plan([approved]), stop: StopSignal(), journal: { journal.add($0); return true })
         XCTAssertEqual(journal.records.first?.steps.first?.outcome, .failed(error: CleanupExecutor.interrupted))
+        XCTAssertEqual(journal.records.first?.steps.first?.step, approved)
+        XCTAssertEqual(tools.calls, ["nix-store --store auto --delete \(nixPathPrefix)x"])
+        XCTAssertEqual(run.steps.first?.executed, tools.calls)
     }
 
     func testNothingRunsWhenTheRecordCantBeSaved() async {
         let tools = FakeTools()
-        var plan = CleanupPlan(snapshot: Demo.snapshot(), selected: [], picks: [:])
-        plan.steps = [step([Target("x")], action: .runOnTargets(Command("nix-store", ["--delete"]), .mac), kind: .nixDeadPaths)]
-        let run = await executor(tools).run(plan, stop: StopSignal(), journal: { _ in false })
+        let run = await executor(tools).run(plan([nixStep([Target(nixPathPrefix + "x")])]), stop: StopSignal(), journal: { _ in false })
         XCTAssertEqual(run.steps[0].outcome, .notRun(reason: CleanupExecutor.notJournaled))
         XCTAssertTrue(tools.calls.isEmpty)
     }
@@ -1576,15 +1676,11 @@ final class CleanupSafetyTests: XCTestCase {
 
     func testAFailureStopsTheRest() async {
         let tools = FakeTools([{ $0.hasPrefix("go") ? ToolOutput(status: 1, stdout: "", stderr: "boom") : nil }])
-        let failing = step([Target("x")], action: .runOnTargets(Command("go", ["clean"]), .mac), kind: .nixDeadPaths)
-        var later = step([Target("y")], action: .runOnTargets(Command("nix-store", ["--delete"]), .mac), kind: .nixDeadPaths)
-        later.item.id = "o/later"
-        var plan = CleanupPlan(snapshot: Demo.snapshot(), selected: [], picks: [:])
-        plan.steps = [failing, later]
-        let run = await executor(tools).run(plan, stop: StopSignal())
+        let failing = step([Target("x")], action: .runOnTargets(Command("go", ["clean"]), .mac), kind: .goBuildCache)
+        let run = await executor(tools).run(plan([failing, nixStep([Target(nixPathPrefix + "y")])]), stop: StopSignal())
         XCTAssertEqual(run.steps[0].outcome, .failed(error: "boom"))
         XCTAssertEqual(run.steps[1].outcome, .notRun(reason: "Not started because an earlier step failed or only partly succeeded."))
-        XCTAssertFalse(tools.calls.contains { $0.hasPrefix("nix-store") })
+        XCTAssertEqual(tools.calls, ["go clean x"])
     }
 
     func testARecheckThatCantListSkipsTheStep() async {
@@ -2074,6 +2170,178 @@ final class RunningAppsTests: XCTestCase {
         XCTAssertTrue(RunningApps.matches("Slack", bundleID: "com.tinyspeck.slackmacgap", name: "Slack"))
         XCTAssertFalse(RunningApps.matches("ms-playwright", bundleID: "com.google.Chrome", name: "Google Chrome"))
         XCTAssertFalse(RunningApps.matches("com.google", bundleID: "com.googlex.app", name: "X"))
+    }
+}
+
+final class NixProviderTests: XCTestCase {
+    private let home = "/Users/USER"
+    private let link = "/Users/USER/.local/state/nix/profiles/profile-8-link"
+    private let path = nixPathPrefix + "sample"
+    private let dead = ["nix-store", "--store", "auto", "--gc", "--print-dead"]
+    private let size = ["nix-store", "--store", "auto", "-q", "--size"]
+    private let roots = ["nix-store", "--store", "auto", "--gc", "--print-roots"]
+
+    private func scan(_ outputs: [ToolOutput]) async -> (ProviderResult, FakeTools) {
+        var answers = outputs.makeIterator()
+        let tools = FakeTools([{ _ in answers.next() }])
+        let context = ScanContext(tools: tools, home: home, fullDiskAccess: false)
+        let result = await NixProvider().scanInstalled(context) { (3, true, 10_000) }
+        return (result, tools)
+    }
+
+    func testAutomaticScanOnlyListsAndSizesLocalDeadPathsInOrder() async throws {
+        let paths = (0...1_000).reversed().map { "\(path)-\($0)" }
+        let (scan, tools) = await scan([
+            ToolOutput(status: 0, stdout: paths.joined(separator: "\n")),
+            ToolOutput(status: 0, stdout: String(repeating: "2\n", count: 1_000)),
+            ToolOutput(status: 0, stdout: "7"),
+        ])
+        XCTAssertEqual(tools.invocations.map(\.argv), [dead, size + paths.prefix(1_000), size + paths.suffix(1)])
+        XCTAssertEqual(tools.invocations.map(\.timeout), [.seconds(600), .seconds(120), .seconds(120)])
+        let items = try XCTUnwrap(scan.owners.first?.items)
+        let item = try XCTUnwrap(items.first { $0.kind == .nixDeadPaths })
+        XCTAssertEqual(item.onDisk, .bytes(2_007))
+        XCTAssertEqual(item.targets.map(\.id), paths)
+        XCTAssertTrue(item.action.isLocalNixDelete)
+        XCTAssertEqual(items.first { $0.kind == .nixLive }?.onDisk, .bytes(7_993))
+        XCTAssertEqual(scan.coverage.first?.status, .measured)
+    }
+
+    func testFailedLocalListingHasCoverageWithoutAnOwnerOrFallback() async throws {
+        let (scan, tools) = await scan([ToolOutput(status: 1, stdout: path, stderr: "error: unrecognised flag '--store'\nPrivate")])
+        XCTAssertEqual(tools.invocations.map(\.argv), [dead])
+        XCTAssertTrue(scan.owners.isEmpty)
+        let coverage = try XCTUnwrap(scan.coverage.first)
+        XCTAssertEqual(coverage.status, .failed)
+        XCTAssertTrue(coverage.detail.contains("dead paths") && coverage.detail.contains("local Nix store"))
+        XCTAssertFalse(coverage.detail.contains("Private"))
+    }
+
+    func testInvalidDeadListingFailsBeforeSizingOrOfferingCleanup() async throws {
+        let batch = (0..<1_000).map { "\(path)-\($0)" }.joined(separator: "\n")
+        for listing in ["Private", "{censored}", " ", "\n", " " + path, path + " ", path + "\r\n", path + "\n\n",
+                        "/Users/Private/result", "/nix/store/short-name", nixPathPrefix + ".hidden", path + "/bin",
+                        path + " -> " + path, path + "\0", path + "\nPrivate", path + "\n" + path + "\n",
+                        batch + "\n--store", batch + "\n" + path + "-0"] {
+            let (scan, tools) = await scan([ToolOutput(status: 0, stdout: listing)])
+            XCTAssertEqual(tools.invocations.count, 1)
+            XCTAssertEqual(tools.invocations.first?.argv, dead)
+            XCTAssertTrue(tools.lookups.all.isEmpty)
+            XCTAssertTrue(scan.owners.isEmpty)
+            let coverage = try XCTUnwrap(scan.coverage.first)
+            XCTAssertEqual(coverage.status, .failed)
+            XCTAssertTrue(coverage.detail.contains("dead paths") && coverage.detail.contains("local Nix store"))
+            XCTAssertFalse(coverage.detail.contains("Private") || coverage.detail.contains(path))
+        }
+    }
+
+    func testNoDeadPathsAndRealZeroAndInt64MaxAreMeasured() async {
+        let (empty, tools) = await scan([ToolOutput(status: 0, stdout: "")])
+        XCTAssertEqual(tools.invocations.map(\.argv), [dead])
+        XCTAssertEqual(empty.owners.first?.items.first { $0.kind == .nixDeadPaths }?.onDisk, .bytes(0))
+        XCTAssertEqual(empty.coverage.first?.status, .measured)
+        for value in [0, Int64.max] {
+            let (scan, tools) = await scan([ToolOutput(status: 0, stdout: path + "\n"), ToolOutput(status: 0, stdout: "\(value)\n")])
+            XCTAssertEqual(tools.invocations.map(\.argv), [dead, size + [path]])
+            XCTAssertEqual(scan.owners.first?.items.first { $0.kind == .nixDeadPaths }?.targets, [Target(path)])
+            XCTAssertEqual(scan.owners.first?.items.first { $0.kind == .nixDeadPaths }?.onDisk, .bytes(value))
+            XCTAssertEqual(scan.coverage.first?.status, .measured)
+        }
+    }
+
+    func testBadSizesRejectTheWholeBatchAndLeaveTheRestUnmeasured() async throws {
+        let paths = [path, path + "-2"]
+        let malformed = ["", "1", "1\n\n2", "1\n2\n3", "1\ninvalid", "1\n-1", "1\n+2", "1\n00", "1\n\(Int64.min)",
+                         "1\n9223372036854775808", "\(Int64.max)\n1", "1\n" + String(repeating: "9", count: 1_000)]
+        let failed = [ToolOutput(status: 1, stdout: "1\n2"), ToolOutput(status: 0, stdout: "1\n2", timedOut: true),
+                      ToolOutput(status: 0, stdout: "1\n2", truncated: true)]
+        for output in malformed.map({ ToolOutput(status: 0, stdout: $0) }) + failed {
+            let (scan, tools) = await scan([ToolOutput(status: 0, stdout: paths.joined(separator: "\n")), output])
+            XCTAssertEqual(tools.invocations.map(\.argv), [dead, size + paths])
+            let items = try XCTUnwrap(scan.owners.first?.items)
+            XCTAssertEqual(items.first { $0.kind == .nixDeadPaths }?.onDisk, .atLeast(0), output.stdout)
+            XCTAssertEqual(items.first { $0.kind == .nixLive }?.onDisk, .notMeasured)
+            XCTAssertEqual(scan.coverage.first?.status, .failed)
+            XCTAssertTrue(scan.coverage.first?.detail.contains("local Nix store") == true)
+        }
+    }
+
+    func testCumulativeOverflowKeepsOnlyTheCompleteBatchesOnEitherSide() async {
+        let paths = (0...2_000).map { "\(path)-\($0)" }
+        let zeros = String(repeating: "0\n", count: 999)
+        let (scan, tools) = await scan([
+            ToolOutput(status: 0, stdout: paths.joined(separator: "\n")),
+            ToolOutput(status: 0, stdout: zeros + "5"),
+            ToolOutput(status: 0, stdout: zeros + String(Int64.max)),
+            ToolOutput(status: 0, stdout: "8"),
+        ])
+        XCTAssertEqual(tools.invocations.map(\.argv), [dead, size + paths[..<1_000], size + paths[1_000..<2_000], size + paths[2_000...]])
+        XCTAssertEqual(scan.owners.first?.items.first { $0.kind == .nixDeadPaths }?.onDisk, .atLeast(13))
+        XCTAssertEqual(scan.owners.first?.items.first { $0.kind == .nixLive }?.onDisk, .notMeasured)
+        XCTAssertEqual(scan.coverage.first?.status, .failed)
+    }
+
+    func testOneLocalRootPrintPerRequestAndRetryUsesTheSuppliedHome() async {
+        let row = "\(link) -> \(path)"
+        var answers = [
+            ToolOutput(status: 1, stdout: row, stderr: "error: unrecognised flag '--store'\nPrivate"),
+            ToolOutput(status: 0, stdout: row),
+            ToolOutput(status: 0, stdout: row, stderr: "warning: Private"),
+            ToolOutput(status: 0, stdout: ""),
+        ].makeIterator()
+        let tools = FakeTools([{ _ in answers.next() }])
+        let unsupported = await NixProvider.roots(tools: tools, home: home)
+        XCTAssertEqual(unsupported, .unsupportedLocalStore)
+        XCTAssertEqual(tools.invocations.map(\.argv), [roots])
+        guard case .listing(let listing) = await NixProvider.roots(tools: tools, home: home) else { return XCTFail() }
+        XCTAssertEqual(listing.status, .complete)
+        XCTAssertEqual(listing.groups.first?.roots.first?.kind, .profileGeneration)
+        guard case .listing(let warning) = await NixProvider.roots(tools: tools, home: home) else { return XCTFail() }
+        XCTAssertEqual(warning.status, .partial)
+        XCTAssertEqual(warning.groups, listing.groups)
+        guard case .listing(let empty) = await NixProvider.roots(tools: tools, home: home) else { return XCTFail() }
+        XCTAssertEqual(empty.status, .empty)
+        XCTAssertEqual(tools.invocations.map(\.argv), Array(repeating: roots, count: 4))
+        XCTAssertEqual(tools.invocations.map(\.timeout), Array(repeating: .seconds(30), count: 4))
+        XCTAssertTrue(tools.lookups.all.isEmpty)
+    }
+
+    func testUnusableRootOutputNeverBecomesAListingOrAnUnsupportedStore() async {
+        let row = "\(link) -> \(path)"
+        let failures: [(String) throws -> ToolOutput?] = [
+            { _ in ToolOutput(status: 1, stdout: row, stderr: "error: Private --store auto") },
+            { _ in ToolOutput(status: 1, stdout: row, stderr: "error: unrecognised flag '--print-roots'") },
+            { _ in ToolOutput(status: 0, stdout: row, timedOut: true) },
+            { _ in ToolOutput(status: 0, stdout: row, truncated: true) },
+            { _ in ToolOutput(status: 1, stdout: row, stderr: "error: unrecognised flag '--store'", truncated: true) },
+            { _ in ToolOutput(status: 0, stdout: "", stderr: "warning: Private") },
+            { _ in throw ShellError.toolNotFound("nix-store") },
+            { _ in throw CancellationError() },
+        ]
+        for failure in failures {
+            let tools = FakeTools([failure])
+            let result = await NixProvider.roots(tools: tools, home: home)
+            XCTAssertEqual(result, .listing(.unavailable))
+            XCTAssertEqual(tools.invocations.map(\.argv), [roots])
+            XCTAssertTrue(tools.lookups.all.isEmpty)
+        }
+    }
+
+    func testCancellationPreventsLaunchAndDiscardsLateSuccessfulRoots() async {
+        let home = home, row = "\(link) -> \(path)"
+        let tools = FakeTools([{ _ in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return ToolOutput(status: 0, stdout: row)
+        }])
+        let before = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await NixProvider.roots(tools: tools, home: home)
+        }.value
+        XCTAssertEqual(before, .listing(.unavailable))
+        XCTAssertTrue(tools.calls.isEmpty)
+        let during = await Task { await NixProvider.roots(tools: tools, home: home) }.value
+        XCTAssertEqual(during, .listing(.unavailable))
+        XCTAssertEqual(tools.invocations.map(\.argv), [roots])
     }
 }
 

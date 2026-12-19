@@ -47,6 +47,81 @@ final class RulesTests: XCTestCase {
     }
 }
 
+final class NixPolicyTests: XCTestCase {
+    let local = Command("nix-store", ["--store", "auto", "--delete"])
+    let legacy = Action.runOnTargets(Command("nix-store", ["--delete"]), .mac)
+
+    func testPreviewBindsTheLocalStoreAndExactApprovedPaths() throws {
+        let scan = Demo.exampleSnapshot()
+        let item = try XCTUnwrap(scan.owner("nix")?.items.first { $0.kind == .nixDeadPaths })
+        let plan = CleanupPlan(snapshot: scan, selected: [item.id], picks: [:], previewTime: scan.date)
+        let step = try XCTUnwrap(plan.steps.first)
+        guard case .runOnTargets(let command, .mac) = step.item.action else { return XCTFail("Expected a Mac tool") }
+        XCTAssertTrue(step.item.action.isLocalNixDelete)
+        XCTAssertEqual(command, local)
+        XCTAssertEqual(step.approvedTargets, item.targets)
+        XCTAssertEqual(command.display(targets: step.approvedTargets.count, unit: item.targetUnit),
+                       "nix-store --store auto --delete <3 store paths: the list below>")
+    }
+
+    func testSavedScansRetireOnlyIncompatibleNixActions() throws {
+        let incompatible: [Action] = [
+            legacy, .runOnTargets(Command("nix-store", ["--store", "other", "--delete"]), .mac),
+            .runOnTargets(Command("nix-store", local.arguments + ["--ignore-liveness"]), .mac),
+            .runOnTargets(Command("other", local.arguments), .mac),
+            .runOnTargets(local, .containerDisk), .runAfterRecheck(local, .mac), .pickToTrash
+        ]
+        let items = incompatible.enumerated().map { i, action in
+            var item = Rules.item(Fact(.nixDeadPaths, key: "\(i)", onDisk: .atLeast(17), targets: [Target("/nix/store/old-\(i)")]))
+            item.action = action
+            return item
+        }
+        let old = Owner(id: "older", name: "Nix", kind: .developerTools, location: "/nix", items: items)
+        var scan = Demo.exampleSnapshot()
+        let baseline = Accounting(scan)
+        let selected: Set<String> = ["nix/nixDeadPaths", "go/goBuildCache"]
+        let expected = CleanupPlan(snapshot: scan, selected: selected, picks: [:], previewTime: scan.date)
+        scan.owners.append(old)
+        let picks = Dictionary(uniqueKeysWithValues: old.items.map { ($0.id, $0.targets) })
+        for format: Int? in [nil, 1, 2] {
+            scan.format = format
+            let saved = try JSONDecoder().decode(Snapshot.self, from: JSONEncoder().encode(scan))
+            XCTAssertEqual(saved.format, format)
+            let restored = saved.migrated()
+            XCTAssertEqual(restored.format, format ?? 1)
+            XCTAssertEqual(restored.migrated(), restored)
+            XCTAssertEqual(restored.disk.dataVolumeUsed, format == nil ? nil : scan.disk.dataVolumeUsed)
+            let retired = try XCTUnwrap(restored.owner(old.id))
+            XCTAssertEqual(retired.onDiskMeasure, old.onDiskMeasure)
+            for (before, after) in zip(old.items, retired.items) {
+                XCTAssertFalse(before.action.isLocalNixDelete)
+                XCTAssertEqual(after.action, .none)
+                XCTAssertEqual(after.tier, .leaveAlone)
+                XCTAssertEqual(after.explanation, "Scan again to review local Nix paths.")
+                XCTAssertEqual(after.onDisk, before.onDisk)
+                XCTAssertEqual(after.reclaimable, before.reclaimable)
+                XCTAssertEqual(after.targets, before.targets)
+            }
+            XCTAssertEqual(CleanupPlan(snapshot: restored, selected: selected.union(picks.keys), picks: picks, previewTime: scan.date), expected)
+            let accounting = Accounting(restored)
+            XCTAssertEqual(accounting.reclaimable(tier: .safe), baseline.reclaimable(tier: .safe))
+            XCTAssertEqual(accounting.userRunItems(tier: .safe), baseline.userRunItems(tier: .safe))
+            XCTAssertEqual(accounting.userRunItems(tier: .probablySafe).count, baseline.userRunItems(tier: .probablySafe).count)
+        }
+    }
+
+    func testHistoricRunKeepsTheOriginalNixCommand() throws {
+        var run = Demo.exampleRun(.example)
+        let i = try XCTUnwrap(run.steps.firstIndex { $0.step.item.kind == .nixDeadPaths })
+        let command = "nix-store --delete " + run.steps[i].step.approvedTargets.map(\.id).joined(separator: " ")
+        run.steps[i].step.item.action = legacy
+        run.steps[i].executed = [command]
+        let saved = try JSONDecoder().decode(RunRecord.self, from: JSONEncoder().encode(run))
+        XCTAssertEqual(saved, run)
+        XCTAssertTrue(Receipt.text(saved).contains("Commands run:\n    \(command)\n"))
+    }
+}
+
 final class CompletenessTests: XCTestCase {
     func testAnIncompleteListHandsFolderClearingToTheUser() {
         var f = Fact(.goModuleCache, onDisk: .atLeast(10), targets: [Target("a")], root: "/r")
@@ -214,6 +289,106 @@ final class AccountingTests: XCTestCase {
     func testUnattributedExcludesOwnVolumes() {
         let onData = snapshot.owners.filter { !$0.isOwnVolume }.map(\.onDisk).reduce(0, +)
         XCTAssertEqual(snapshot.unattributed, snapshot.disk.dataVolumeUsed! - onData)
+    }
+}
+
+final class NixAccountingTests: XCTestCase {
+    private let path = Target("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-sample")
+    private let go = Owner(id: "go", name: "Go", kind: .developerTools, location: "~", items: [
+        Rules.item(Fact(.goBuildCache, onDisk: .bytes(1), targets: [Target("~/one")], root: "~/one"))
+    ])
+
+    private func snapshot(_ dead: Measure, ownVolume: Bool = true) -> Snapshot {
+        let nix = Owner(id: "nix", name: "Nix", kind: .developerTools, location: "/nix", isOwnVolume: ownVolume, items: [
+            Rules.item(Fact(.nixDeadPaths, onDisk: dead, targets: [path], counts: ["paths": 1])),
+            Rules.item(Fact(.nixLive, onDisk: ownVolume && dead.isExact ? .bytes(0) : .notMeasured))
+        ])
+        return Snapshot(date: Demo.scanDate, scanDuration: 1, disk: .init(total: 100_000, free: 25_000, purgeable: 0, dataVolumeUsed: 60_000),
+                        owners: [nix], coverage: [])
+    }
+
+    private func preview(_ s: Snapshot) -> CleanupPlan {
+        CleanupPlan(snapshot: s, selected: ["nix/nixDeadPaths", "go/goBuildCache"], picks: [:], previewTime: s.date)
+    }
+
+    func testMaximumAloneAndWithOneGoByteInEitherOrder() throws {
+        let maximum = ByteFormat.string(.max)
+        for (size, addGo, overflow) in [(Int64.max, false, false), (.max - 1, true, false), (.max, true, true)] {
+            var s = snapshot(.bytes(size))
+            if addGo { s.owners.append(go) }
+            for _ in 0..<s.owners.count {
+                let a = Accounting(s), plan = preview(s)
+                let safe = a.reclaimable(tier: .safe)
+                let expected = (overflow ? "≥ " : "") + maximum
+                XCTAssertEqual(safe[.mac], .max)
+                XCTAssertEqual(safe.text(.mac), expected)
+                XCTAssertEqual(a.attributedOnDisk, overflow ? nil : .max)
+                XCTAssertEqual(a.attributedText, expected)
+                XCTAssertEqual(a.onDiskByKind[.developerTools], overflow ? nil : .max)
+                XCTAssertEqual(a.diskSegments.first { $0.kind == .developerTools }?.bytesText, expected)
+                XCTAssertEqual(s.unattributed, addGo ? 59_999 : 60_000)
+                XCTAssertEqual(plan.steps.map(\.id), s.owners.map { $0.items[0].id })
+                XCTAssertEqual(plan.steps.first { $0.item.kind == .nixDeadPaths }?.approvedTargets, [path])
+                XCTAssertEqual(plan.expectedText(.mac), expected)
+                let run = RunRecord(started: s.date, finished: s.date, steps: plan.steps.map { .init(step: $0, outcome: .done(measured: $0.expectedBytes)) })
+                let saved = try JSONDecoder().decode(RunRecord.self, from: JSONEncoder().encode(run))
+                XCTAssertEqual(saved, run)
+                XCTAssertEqual(saved.summary.columns.first?.amount, overflow ? "Total reduction too large to display" : maximum + " reduction")
+                XCTAssertTrue(Receipt.text(saved).contains("Predicted \(expected) for steps that ran"))
+                XCTAssertTrue(Receipt.text(saved).contains("Measured across the whole /nix volume"))
+                s.owners.reverse()
+            }
+        }
+    }
+
+    func testSharedVolumeAndHostDestinationsStaySeparate() throws {
+        var s = snapshot(.bytes(.max), ownVolume: false)
+        s.owners.append(go)
+        XCTAssertEqual(s.unattributed, 0)
+        s.disk.dataVolumeUsed = nil
+        XCTAssertNil(s.unattributed)
+        XCTAssertEqual(Accounting(s).unattributedOnDisk, 0)
+        XCTAssertFalse(Accounting(s).diskSegments.contains { $0.id == "other" })
+
+        s.owners[1] = try XCTUnwrap(Demo.exampleSnapshot().owner("chat"))
+        let a = Accounting(s), safe = a.reclaimable(tier: .safe)
+        XCTAssertNil(safe.onHost)
+        XCTAssertEqual(safe.text(.mac), ByteFormat.string(.max))
+        XCTAssertEqual(safe.text(.trash), "3.5 GB")
+        XCTAssertNil(a.attributedOnDisk)
+        XCTAssertEqual(a.diskSegments.first { $0.kind == .developerTools }?.bytesText, "≥ " + ByteFormat.string(.max), "the live store on a shared volume wasn't measured")
+        XCTAssertEqual(a.diskSegments.first { $0.kind == .apps }?.bytesText, "3.5 GB")
+    }
+
+    func testUnsizedPathsKeepTheirLowerBoundAlongsideOtherDestinations() throws {
+        var s = snapshot(.bytes(0))
+        XCTAssertEqual(Accounting(s).reclaimableLabel(owner: s.owners[0]), ReclaimableLabel.none)
+        XCTAssertEqual(Accounting(s).unmeasuredCount(tier: .safe), 0)
+        XCTAssertEqual(preview(s).expectedText(.mac), "0 bytes")
+
+        s = snapshot(.atLeast(0))
+        let a = Accounting(s), safe = a.reclaimable(tier: .safe)
+        XCTAssertEqual(a.reclaimableLabel(owner: s.owners[0]), .bytes(safe))
+        XCTAssertEqual(safe.visibleDestinations, [.mac])
+        XCTAssertEqual(safe.text(.mac), "≥ 0 bytes")
+        XCTAssertEqual(a.attributedText, "≥ 0 bytes")
+        XCTAssertEqual(a.diskSegments.first { $0.kind == .developerTools }?.bytesText, "≥ 0 bytes")
+        XCTAssertEqual(a.unmeasuredCount(tier: .safe), 1)
+        XCTAssertEqual(preview(s).steps.map(\.approvedTargets), [[path]])
+        XCTAssertEqual(preview(s).expectedText(.mac), "≥ 0 bytes")
+        let cleaned = Accounting(s, cleaned: ["nix/nixDeadPaths"])
+        XCTAssertEqual(cleaned.reclaimableLabel(owner: s.owners[0]), .cleaned)
+        XCTAssertTrue(cleaned.reclaimable(tier: .safe).visibleDestinations.isEmpty)
+        XCTAssertEqual(cleaned.unmeasuredCount(tier: .safe), 0)
+
+        s.owners.append(try XCTUnwrap(Demo.exampleSnapshot().owner("chat")))
+        let mixed = Accounting(s).reclaimable(tier: .safe)
+        XCTAssertEqual(mixed.visibleDestinations, [.mac, .trash])
+        XCTAssertEqual(mixed.text(.mac), "≥ 0 bytes")
+        XCTAssertEqual(mixed.text(.trash), "3.5 GB")
+        s.owners.append(go)
+        XCTAssertEqual(Accounting(s).reclaimable(tier: .safe).text(.mac), "≥ " + ByteFormat.string(1))
+        XCTAssertEqual(preview(s).expectedText(.mac), "≥ " + ByteFormat.string(1))
     }
 }
 

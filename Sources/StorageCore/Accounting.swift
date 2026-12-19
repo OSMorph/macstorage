@@ -1,12 +1,25 @@
 import Foundation
 
+extension Sequence where Element == Int64 {
+    /// Sum nonnegative byte counts, returning nil if the total exceeds Int64.
+    var byteTotal: Int64? {
+        var total: Int64 = 0
+        for bytes in self {
+            let (sum, overflow) = total.addingReportingOverflow(bytes)
+            guard !overflow else { return nil }
+            total = sum
+        }
+        return total
+    }
+}
+
 /// Reclaimable space split by where it comes back. The three parts are never added
 /// into one "freed" number in the UI, because they mean different things.
 public struct Reclaimable: Equatable, Sendable {
     public var byDestination: [Destination: Int64] = [:]
     /// Destinations whose figure is partly an upper bound (unused Docker images share layers).
     public var upperBound: Set<Destination> = []
-    /// Destinations whose figure is partly a lower bound (a walk that stopped early).
+    /// Includes totals too large to represent, for which we know at least Int64.max.
     public var lowerBound: Set<Destination> = []
 
     /// True when part of the total is an upper bound.
@@ -14,22 +27,34 @@ public struct Reclaimable: Equatable, Sendable {
 
     /// "≤ " or "≥ " for a destination whose figure isn't exact, "" otherwise.
     public func boundPrefix(_ d: Destination) -> String {
-        guard self[d] > 0 else { return "" }
-        return upperBound.contains(d) ? "≤ " : lowerBound.contains(d) ? "≥ " : ""
+        if lowerBound.contains(d) { return "≥ " }
+        return upperBound.contains(d) && self[d] > 0 ? "≤ " : ""
+    }
+
+    public func text(_ d: Destination) -> String {
+        if upperBound.contains(d) && lowerBound.contains(d) { return "Mixed estimates" }
+        return boundPrefix(d) + ByteFormat.string(self[d])
+    }
+
+    /// Even a zero lower bound represents work the app can still perform.
+    public var visibleDestinations: [Destination] {
+        Destination.allCases.filter { self[$0] > 0 || lowerBound.contains($0) }
     }
 
     public init() {}
 
     public subscript(_ d: Destination) -> Int64 { byDestination[d, default: 0] }
 
-    /// Bars and map hatching cover Mac tools and Trash moves. Reductions inside
-    /// a VM may leave the disk file the same size.
-    public var onHost: Int64 { Destination.allCases.filter(\.isOnHost).map { self[$0] }.reduce(0, +) }
+    /// Bars and map hatching cover Mac tools and Trash moves. A nil sum is larger
+    /// than any bar's measured host size. Reductions inside a VM don't count.
+    public var onHost: Int64? { Destination.allCases.filter(\.isOnHost).map { self[$0] }.byteTotal }
 
     mutating func add(_ item: Item) {
         guard let bytes = item.reclaimable.bytes, let d = item.action.destination else { return }
-        byDestination[d, default: 0] += bytes
-        if item.reclaimableIsUpperBound { upperBound.insert(d) }
+        let (sum, overflow) = self[d].addingReportingOverflow(bytes)
+        byDestination[d] = overflow ? .max : sum
+        if overflow { lowerBound.insert(d) }
+        if item.reclaimableIsUpperBound && bytes > 0 { upperBound.insert(d) }
         if case .atLeast = item.reclaimable { lowerBound.insert(d) }
     }
 }
@@ -63,7 +88,9 @@ public struct Accounting: Sendable {
 
     /// Items with an unknown or unmeasured reclaimable size in a tier.
     public func unmeasuredCount(tier: Tier) -> Int {
-        allItems.filter { $0.tier == tier && $0.reclaimable.bytes == nil }.count
+        allItems.filter {
+            $0.tier == tier && !cleaned.contains($0.id) && ($0.reclaimable.bytes == nil || $0.reclaimable == .atLeast(0))
+        }.count
     }
 
     /// Your own data, on disk (nothing estimated).
@@ -82,43 +109,64 @@ public struct Accounting: Sendable {
     /// "Unknown", "0 bytes" or "Cleaned today".
     public func reclaimableLabel(owner: Owner) -> ReclaimableLabel {
         let r = reclaimable(owner: owner)
-        if r.byDestination.values.contains(where: { $0 > 0 }) { return .bytes(r) }
+        if !r.visibleDestinations.isEmpty { return .bytes(r) }
         if owner.items.contains(where: { partlyCleaned.contains($0.id) }) { return .partlyCleaned }
         if owner.items.contains(where: { cleaned.contains($0.id) }) { return .cleaned }
         let undecided = owner.items.contains { $0.reclaimable == .unknown && $0.tier != .leaveAlone && $0.tier != .notRemovable }
         return undecided ? .unknown : .none
     }
 
-    /// Bytes per kind for the disk bar.
+    /// Every kind has a total (zero if absent) unless the sum exceeds Int64.
     public var onDiskByKind: [OwnerKind: Int64] {
-        snapshot.owners.reduce(into: [:]) { $0[$1.kind, default: 0] += $1.hostOnDisk }
+        OwnerKind.allCases.reduce(into: [:]) { totals, kind in
+            totals[kind] = snapshot.owners.lazy.filter { $0.kind == kind }.map(\.hostOnDisk).byteTotal
+        }
+    }
+
+    public var attributedOnDisk: Int64? { snapshot.owners.lazy.map(\.hostOnDisk).byteTotal }
+
+    private var lowerBoundKinds: Set<OwnerKind> {
+        Set(snapshot.owners.compactMap { owner in
+            if case .atLeast = owner.onDiskMeasure { return owner.kind }
+            return nil
+        })
+    }
+
+    public var attributedText: String {
+        let bytes = attributedOnDisk
+        return (bytes == nil || !lowerBoundKinds.isEmpty ? "≥ " : "") + ByteFormat.string(bytes ?? .max)
     }
 
     /// The "Not attributed yet" figure: space on the Data volume no owner accounts for, or,
     /// when the Data volume wasn't measured, all used space no owner accounts for.
     public var unattributedOnDisk: Int64 {
-        unattributedOnDisk(accounted: onDiskByKind.values.reduce(0, +))
+        snapshot.unattributed ?? remainingOnDisk
     }
 
-    private func unattributedOnDisk(accounted: Int64) -> Int64 {
-        snapshot.unattributed ?? max(0, snapshot.disk.used - accounted)
+    private var remainingOnDisk: Int64 {
+        // A sum beyond Int64 exceeds every possible reading of used space.
+        guard let accounted = attributedOnDisk else { return 0 }
+        return max(0, snapshot.disk.used - accounted)
     }
 
     /// The disk bar: owners by kind, then what no owner accounts for, then free space.
     /// Together they add up to the disk's capacity (unless owners overlap, which the
     /// accounting avoids).
     public var diskSegments: [DiskSegment] {
-        let byKind = onDiskByKind
-        var segments = OwnerKind.allCases.map { DiskSegment(id: $0.rawValue, label: $0.label, kind: $0, bytes: byKind[$0, default: 0]) }
-        let accounted = segments.map(\.bytes).reduce(0, +)
-        let unattributed = unattributedOnDisk(accounted: accounted)
+        let byKind = onDiskByKind, partial = lowerBoundKinds
+        var segments = OwnerKind.allCases.map {
+            DiskSegment(id: $0.rawValue, label: $0.label, kind: $0, bytes: byKind[$0] ?? .max,
+                        isLowerBound: byKind[$0] == nil || partial.contains($0))
+        }
+        let remaining = remainingOnDisk
+        let unattributed = snapshot.unattributed ?? remaining
         segments.append(DiskSegment(id: "unattributed", label: "Not attributed yet", bytes: unattributed))
         // Space used outside the Data volume that no owner accounts for: Recovery, other
         // volumes, the container's own reserve. (APFS charges a local snapshot to its volume,
         // so the Data volume's snapshots are in its used space.) Without the Data volume's
         // size, it's all unattributed.
-        if snapshot.unattributed != nil {
-            segments.append(DiskSegment(id: "other", label: "Other volumes", bytes: max(0, snapshot.disk.used - accounted - unattributed)))
+        if snapshot.disk.dataVolumeUsed != nil {
+            segments.append(DiskSegment(id: "other", label: "Other volumes", bytes: max(0, remaining - unattributed)))
         }
         segments.append(DiskSegment(id: "free", label: "Free", bytes: snapshot.disk.free))
         return segments
@@ -134,12 +182,15 @@ public struct DiskSegment: Identifiable, Equatable, Sendable {
     /// The owner kind it stands for, or nil for unattributed, other and free space.
     public var kind: OwnerKind?
     public var bytes: Int64
+    public var isLowerBound: Bool
+    public var bytesText: String { (isLowerBound ? "≥ " : "") + ByteFormat.string(bytes) }
 
-    public init(id: String, label: String, kind: OwnerKind? = nil, bytes: Int64) {
+    public init(id: String, label: String, kind: OwnerKind? = nil, bytes: Int64, isLowerBound: Bool = false) {
         self.id = id
         self.label = label
         self.kind = kind
         self.bytes = bytes
+        self.isLowerBound = isLowerBound
     }
 }
 

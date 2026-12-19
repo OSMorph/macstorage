@@ -1,6 +1,6 @@
 # macstorage: plan
 
-**Status.** M0 is done. M1 (UI/UX design) settled over five review rounds. Versions 0.1.0 to 0.1.2 cover the first implementation of M2–M5. **R1 (cleanup receipts with free-space readings) and R2 (caches that grew back) passed CI on Linux and macOS. R3 (reviewed diagnostics export) is in progress. None of the three has been released.** Checks on a managed (MDM) Mac are still open. Personal project, shared publicly with no support commitment (see "Repository").
+**Status.** M0 is done. M1 (UI/UX design) settled over five review rounds. Versions 0.1.0 to 0.1.2 cover the first implementation of M2–M5. **R1 (cleanup receipts with free-space readings), R2 (caches that grew back) and R3 (reviewed diagnostics export) passed CI on Linux and macOS. R4 (direct Nix roots) is in progress. All four are unreleased.** Checks on a managed (MDM) Mac are still open. Personal project, shared publicly with no support commitment (see "Repository").
 
 ## Goal
 
@@ -75,7 +75,7 @@ Each item carries two numbers: **on disk** and **reclaimable** (an estimate of w
 - The disk bar shows space by owner kind, then "Not attributed yet" (Data volume used minus what owners account for), "Other volumes" and free space, so the gap is visible instead of hidden.
 - Local snapshots as their own bucket (`tmutil listlocalsnapshots`, `diskutil apfs listSnapshots`) are **proposed, not built**. Space they hold doesn't appear in any folder, but it isn't yet known how much of it a non-admin app can see.
 
-**What each tool reports.** The paths and commands below are expectations. M0 checks each one on a real Mac before it's relied on.
+**What each tool reports.** The table lists expected sources. M0 checked a subset on one unmanaged Mac.
 
 | Owner | What it counts | Source |
 |---|---|---|
@@ -83,13 +83,18 @@ Each item carries two numbers: **on disk** and **reclaimable** (an estimate of w
 | OrbStack | Its data image vs what's inside | `docker system df` (orbstack context) |
 | podman machine | Each machine's disk vs what's inside it, untagged images, images no container uses | `podman machine list/inspect`, `podman system df -v`, `podman images` |
 | colima | Each profile's disk vs what's inside | `colima list`, docker context per profile |
-| Nix | Store volume total, dead paths, old profile generations (user, home-manager, nix-darwin) | `statfs /nix`, `nix-store --gc --print-dead` + `nix path-info -S`, list generations |
+| Nix scan (R4) | Dead paths and their NAR sizes, space used on a separate `/nix` volume, count of old system generations | `nix-store --store auto --gc --print-dead`, then `nix-store --store auto -q --size <paths>` in batches, volume usage and `/nix/var/nix/profiles/system-*-link` |
+| Nix roots (R4, on request only) | Visible direct references grouped by store path | `nix-store --store auto --gc --print-roots` |
 | Xcode | DerivedData per project (read from each folder's `info.plist`), Archives, iOS DeviceSupport per OS version, simulator devices and runtimes, unavailable simulators | file walk, `xcrun simctl list -j`, `xcrun simctl runtime list -j` |
 | Homebrew | Download cache, old versions | `brew --cache`, `brew cleanup -n` (dry run) |
 | Language caches | Go build/module cache, npm, pnpm store, yarn, bun, volta, pip, uv, cargo registry, rustup toolchains, Gradle, Maven, CocoaPods | Ask each tool for its cache dir (`go env`, `npm config get cache`, `uv cache dir`, …), then walk it |
 | Git checkouts | Repos found automatically anywhere in the home folder (skipping `~/Library`), with extra folders configurable, grouped by origin plus root commit, so dozens of dated worktrees of one repo show up together. Per copy: size, build output (`node_modules`, `target`, `.build`, `dist`), last commit, and whether it has uncommitted or unpushed work | file walk + `git` |
 | Personal | Downloads, Desktop, iOS backups, Mail, Messages attachments, Photos, Trash | file walk |
 | System and apps | `~/Library/Caches`, logs, crash reports, app support, by app | file walk |
+
+**Local Nix store (R4).** The app puts `--store auto` before every `nix-store` operation to use the local store directly or through its daemon. If an installation rejects the selector, the app never retries without it. **Scan coverage** identifies the local check that failed.
+
+Each scan automatically lists dead paths and estimates their disk cost from NAR sizes. If a batch can't be sized, the sum is a lower bound. To estimate the rest of the store, the app needs all batches and the space used on a separate `/nix` volume.
 
 **Container engines that aren't running.** The app doesn't start them on its own. It shows the VM disk's allocated size with "start the engine to see inside" and a button to do it. Several engines installed side by side is itself a finding: each has its own VM disk, probably holding copies of the same images.
 
@@ -100,7 +105,7 @@ Each item carries two numbers: **on disk** and **reclaimable** (an estimate of w
 | Tier | Meaning | Examples | Cleanup allowed? |
 |---|---|---|---|
 | **Safe** | Rebuilds itself automatically | Go build cache, npm/pip/uv caches, untagged container images, Nix dead paths, DerivedData, unavailable simulators, `brew cleanup` | Yes |
-| **Probably safe** | Stale or rebuildable with effort | Tagged images not used for N days, old toolchains or simulator runtimes, DeviceSupport for iOS versions no longer used, `node_modules` in inactive checkouts, clean and fully pushed old worktrees, old Nix generations | Yes, unticked by default |
+| **Probably safe** | Stale or rebuildable with effort | Tagged images not used for N days, old toolchains or simulator runtimes, DeviceSupport for iOS versions no longer used, `node_modules` in inactive checkouts, clean and fully pushed old worktrees, old Nix system generations (manual only) | Yes, unticked by default |
 | **Review** | Holds unique data | Worktrees with uncommitted or unpushed work, Downloads, iOS backups, Archives, container volumes, Mail and Messages attachments | Only per item, with an extra confirmation, and only to the Trash |
 | **Leave alone** | System-owned or in use | Sealed system volume, running containers, images used by containers, current Nix generation, booted simulators | No |
 
@@ -115,7 +120,11 @@ Every item shows the rule that matched, why, how it gets rebuilt if that's relev
 - **Cleanup:** the selection, then the preview, then the run log (see below).
 - **Scan coverage:** what was scanned, what couldn't be read (permissions, engine not running), and how long each part took.
 
-The treemap is drawn with SwiftUI `Canvas` using a squarified layout. Flat collections like the Nix store are grouped by GC root or package name instead of hash-named folders.
+The squarified treemap uses SwiftUI buttons for owners and their items. Nix roots appear only in the item details.
+
+**Inspect Nix roots (R4).** Choose **By owner → Nix store → Current system and what it uses → Show Nix roots**. A root tells Nix to keep a store path and its dependencies. Each request makes one read-only check with a 30-second timeout. Like the dead-path listing, it runs no garbage collection. The check has its own timestamp and leaves scan sizes and cleanup selections unchanged.
+
+Filter by root or store path, then expand a result to select the full paths. Permissions can hide roots. The inspector distinguishes a partial list, a successful empty reply and a filter with no matches. None proves a path is unused. If the lookup fails, retry in the same pane. Roots can share dependencies, so the inspector offers no removal action or estimate of closure size, bytes held by a root or space you'd recover.
 
 ## Cleanup (milestone 5)
 
@@ -125,7 +134,8 @@ The treemap is drawn with SwiftUI `Canvas` using a squarified layout. Flat colle
    - how (the exact tool command with its full arguments, or "Move to Trash")
    - the expected reduction and its bound (exact, ≥, ≤, or "Mixed estimates" when bounds point both ways), per destination and never added across destinations
    - the tier, plus warnings ("Space inside a VM may stay in its disk file on your Mac", "Moved items still take space until they're deleted")
-   - where the tool has a dry run (`brew cleanup -n`, `nix-store --gc --print-dead`), the preview is built from it. Otherwise the app lists the targets itself (for example the exact image IDs `docker image prune` would remove).
+   - the targets come from the scan, for example Homebrew's dry run (`brew cleanup -n`) or Nix's dead-path list. An empty Nix list needs no cleanup.
+   - in R4 the preview and every deletion batch use `nix-store --store auto --delete <paths>` with exactly the approved dead paths. This adds local store selection to the original M1 example. An older approval without the selector can't run. Scan again to review local paths. Past receipts stay unchanged.
    - actions the app can't bind to an approved list, irreversible deletes and anything needing admin aren't part of the plan. Their item shows a command to copy instead.
 3. **Confirm.** The preview is the confirmation. Its footer stays in view while the list scrolls. **Run** starts the steps, and is only enabled once the checkbox for files the user picked is ticked, when there are any. Cancel runs nothing.
 4. **Run.** Steps run one at a time with each step's status shown. A failed check can skip a whole step. For Trash moves, the app checks each approved item separately. It can move the verified items and lists any it couldn't verify as left alone in the results. The run is journaled before each step, and if that save fails no further step starts. **Stop after this step** lets the current step finish with its real outcome. A failed command or a partial failure stops the run. Leaving an unverified item alone doesn't stop it.
@@ -231,7 +241,9 @@ Result: an updated plan with the paths, commands and distribution option confirm
 
 **R2. Caches that grew back (proposed 0.3.0).** App build 63 (CI run `50401689950` at `25ce0ae`) passed all 111 Linux and 247 macOS tests. `CacheChangeTests` covers the five eligible caches, both thresholds and gaps in readings. Mac tests use temporary folders and simulated tools. Reviewers inspected all 132 demo PNGs (33 states at two window sizes in light and dark mode) and verified the ZIP checksum. Both signatures in the universal app (arm64 and x86_64) matched the project's self-signed certificate. Gatekeeper rejected the unnotarized build as expected.
 
-**R3. Export diagnostics (in progress).** Scan coverage opens a [report for review](#development-without-a-mac-at-hand). `DiagnosticsTests` covers sample parsing, omissions, limits and edits. `RecordingToolsTests` checks that the scan gets the original tool results and that late replies and cleanup calls stay out of the report. Hosted CI and artifact review are pending.
+**R3. Export diagnostics (proposed 0.4.0).** App build 64 (CI run `50412703475` at `732a516`) passed all 134 Linux and 277 macOS tests, including checks for redactions, omissions and size limits in the [diagnostics report](#development-without-a-mac-at-hand). Reviewers verified all 148 original demo PNGs and the ZIP checksum. Both signatures in the universal app (arm64 and x86_64) matched the project's self-signed certificate. Gatekeeper rejected the unnotarized build as expected. The release job was skipped.
+
+**R4. What keeps this Nix path live? (proposed 0.5.0, in progress).** The inspector shows direct references on request. Scans, lookups and approved deletions use the same local store selector. Old system generations still have a separate manual command that requires admin rights.
 
 **Evidence sources.** The M0 report records observations on one unmanaged Mac. Demo screenshots show the interface with sample data. Installation, permissions and cleanup with real tools need separate checks.
 
@@ -242,10 +254,11 @@ Result: an updated plan with the paths, commands and distribution option confirm
 - Free-space readings: how much APFS accounting delays, VM trimming and other writers move them, and when Finder finishes a Trash deletion.
 - Real cleanup effects for each tool, and how each engine's VM disk file responds to pruning.
 - How cache readings change when a tool moves, recreates or only partly clears a folder, a build runs during cleanup or APFS clones share space. Growth can reflect useful work. Folder sizes alone can't tell which files came back.
-- Diagnostics with different tool versions and large scans under memory pressure. The native save dialog and managed Mac restrictions still need testing, as do keyboard navigation, focus, VoiceOver and responsiveness.
+- Diagnostics with different tool versions and large scans under memory pressure. Copying and saving a real report, the native save dialog and managed Mac restrictions still need testing, as do keyboard navigation, focus, VoiceOver and responsiveness.
+- Local store selection and live Nix operations across single-user and daemon installations, older versions and Determinate Nix. Check profile layouts, output quoting, permissions, hidden roots and lookup times.
 
 **Later**
-- R4 proposes an on-demand lookup of direct Nix roots. R5 proposes "Since the last scan" and changes to how History handles missing owners.
+- R5 proposes "Since the last scan" and changes to how History handles missing owners.
 - Keep unfamiliar diagnostic output out of reports until we can describe which fields are safe to include.
 - Background scans (login item or LaunchAgent), low-space notifications, menu-bar extra showing free space and the biggest recent growth.
 - Local snapshot inventory (proposed above), once non-admin coverage is known.
@@ -257,13 +270,13 @@ Result: an updated plan with the paths, commands and distribution option confirm
 - macOS CI runners compile the full app and run all tests on code changes.
 - To try a change on a Mac: push a `v*` tag (or `probe-v*` in M0), wait for the release job, download the zip from GitHub Releases, move the app to `/Applications`, remove the quarantine mark (option A only), and open it. No Xcode needed on the Mac. Builds from any branch are also downloadable from the CI run's artifacts, signed the same way.
 
-**Review a scan report (R3, in progress).** After a scan finishes, open **Scan coverage → Export diagnostics…**. The **Diagnostics report** uses checks the scan already ran. Opening it runs no commands and sends nothing.
+**Review a scan report (R3).** After a scan finishes, open **Scan coverage → Export diagnostics…**. The **Diagnostics report** uses checks already captured for that scan. Opening it runs no commands and sends nothing.
 
 1. Read the preview and check the replacement and omission counts. Enter any **Extra words to hide (comma-separated)** and review the updated text.
 2. **Copy** puts the preview text on the clipboard. **Save report…** writes the same text to a UTF-8 file you choose. Both buttons are disabled while the preview updates or if it can't be generated.
 3. Cancel the save to return to the preview without writing a file. If writing fails, you can choose another location. **Close** exits the review without copying or saving.
 
-Diagnostics stay in memory for the current scan only. Starting another scan, replacing the scan results or quitting the app discards them. A stopped scan or a scan restored from disk has no report. Choose **Scan again** and let it finish. Diagnostics are optional and never go into History.
+Diagnostics stay in memory for the current scan only. Starting another scan, replacing the scan results or quitting the app discards them. A stopped scan or a scan restored from disk has no report. Looking up Nix roots in R4 can't create one. Choose **Scan again** and let it finish. Diagnostics are optional and never go into History.
 
 ## Repository
 
@@ -280,8 +293,9 @@ Nothing in the repository, its CI logs or its releases should identify the perso
 The earlier M0 probe scrubbed names and paths from a broad discovery report. R3 builds a smaller report from selected fields as the app scans. Diagnostics never log or save raw tool output.
 
 - **Check details.** The report shows app and macOS versions, Full Disk Access at scan time, scan status, fixed check names, argument counts, outcomes, timings, timeouts and truncation.
-- **Examples.** Only recognized Nix dead paths and matching size rows from successful, complete calls can appear. The app replaces store hashes and package names consistently within the report and keeps the original byte counts. Other tools contribute check details only.
-- **Omissions.** The report excludes argument values, environment variables, error text, Git output, cache paths, owner names, coverage descriptions, cleanup targets and receipts. Login-shell discovery, rechecks and cleanup run outside the recorder.
+- **Examples.** Only recognized rows from successful, untruncated local Nix calls can appear. For dead paths the app replaces store hashes and package names consistently and keeps matching byte counts. Other tools contribute check details only.
+- **Nix roots (R4).** Leaving the item clears the paths and filter. Neither goes into a saved scan, History, receipts or logs. A lookup can add anonymous examples only to the current scan's existing diagnostics session. The app substitutes synthetic links, transient IDs and store paths, preserving repeated references. It discards cancelled or late results and never includes the filter text.
+- **Omissions.** The report excludes argument values, environment variables, error text, Git output, cache paths, owner names, coverage descriptions, cleanup targets and receipts. Login-shell discovery and cleanup, including its rechecks, run outside the recorder.
 - **Limits.** Samples are capped at 64 KiB per call and the report at 2 MiB per session including check details. Unknown or excess rows are dropped whole. The summary counts omitted checks and omitted output rows for the checks shown.
 
 **Review every excerpt before sharing.** Timings, counts, sizes and the shape of repeated entries can still identify a person, machine or project. Prefer synthetic [test fixtures](../Tests/StorageCoreTests/Fixtures/README.md). For a real example, keep only the smallest excerpt of the reviewed report that reproduces the problem. Check it again for identifying details and document the tool format without naming the source machine. Never commit raw output or a whole report.

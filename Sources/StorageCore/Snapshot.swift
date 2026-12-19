@@ -34,8 +34,10 @@ public struct Snapshot: Codable, Equatable, Sendable {
     /// Space on the Data volume that no owner accounts for, or nil when the Data volume
     /// wasn't measured.
     public var unattributed: Int64? {
-        let attributed = owners.filter { !$0.isOwnVolume }.map(\.hostOnDisk).reduce(0, +)
-        return disk.dataVolumeUsed.map { max(0, $0 - attributed) }
+        disk.dataVolumeUsed.map { used in
+            // Subtract each nonnegative contribution so even overlapping sizes cannot overflow.
+            owners.lazy.filter { !$0.isOwnVolume }.reduce(used) { max(0, $0 - $1.hostOnDisk) }
+        }
     }
 
     public func owner(_ id: String) -> Owner? { owners.first { $0.id == id } }
@@ -46,12 +48,19 @@ public struct Snapshot: Codable, Equatable, Sendable {
     /// Areas the scan didn't finish.
     public var unfinishedAreas: [String] { coverage.filter { $0.status == .stopped }.map(\.area) }
 
-    /// A scan saved by version 0.1.0, with what it measured wrongly marked not measured:
-    /// the macOS and Nix volumes and the Data volume, all read as the APFS container's used
-    /// space. Everything else it measured stands.
+    /// A saved Nix command may predate local store selection even in format 2.
+    /// Retire it without changing the store the user approved.
     public func migrated() -> Snapshot {
-        guard format == nil else { return self }
         var s = self
+        for (o, owner) in owners.enumerated() {
+            for (i, item) in owner.items.enumerated() where item.kind == .nixDeadPaths && !item.action.isLocalNixDelete {
+                s.owners[o].items[i].action = .none
+                s.owners[o].items[i].tier = .leaveAlone
+                s.owners[o].items[i].explanation = Rules.nixRescanMessage
+            }
+        }
+        // Version 0.1.0 read the whole APFS container's usage for each volume.
+        guard format == nil else { return s }
         s.format = Self.migratedFormat
         s.disk.dataVolumeUsed = nil
         for o in s.owners.indices {

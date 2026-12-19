@@ -62,9 +62,19 @@ public enum ItemKind: String, Codable, CaseIterable, Sendable {
     case macOSVolume, commandLineTools
 }
 
+extension Action {
+    public var isLocalNixDelete: Bool { self == Rules.nixDelete }
+}
+
 /// The recommendation table: fact in, item with tier, explanation and action out.
 /// Kept as plain data so it can be read and tested in one place.
 public enum Rules {
+    public static let nixStoreArguments = ["--store", "auto"]
+    fileprivate static let nixDelete = Action.runOnTargets(Command("nix-store", nixStoreArguments + ["--delete"]), .mac)
+    public static let nixRescanMessage = "Scan again to review local Nix paths."
+    public static let nixRootsExplanation = "A root tells Nix to keep a store path and its dependencies."
+    public static let nixRootsCaveat = "Other roots may share dependencies. Removing one reference may free no space."
+
     public static func item(_ f: Fact) -> Item {
         let r = rule(for: f)
         let reclaimable = f.reclaimable ?? (r.tier.isCleanable ? f.onDisk : .bytes(0))
@@ -128,7 +138,7 @@ public enum Rules {
             return Rule(name: "Dead store paths", tier: .safe,
                         why: "\(f.count("paths")) store paths that no profile or GC root refers to. Nix fetches or rebuilds them if they are ever needed again. The app deletes exactly the approved list, and Nix refuses any path that has become live since.",
                         basis: "Sum of NAR sizes, close to the real disk cost.",
-                        action: .runOnTargets(Command("nix-store", ["--delete"]), .mac), unit: "store path")
+                        action: nixDelete, unit: "store path")
         case .nixOldGenerations:
             return Rule(name: "Old system generations", tier: .probablySafe,
                         why: "\(f.count("generations")) system generations besides the current one. Removing a generation turns the paths only it used into dead paths for the next garbage collection, and you can't roll back to it any more.",

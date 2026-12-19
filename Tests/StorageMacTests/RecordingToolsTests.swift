@@ -162,13 +162,69 @@ final class RecordingToolsTests: XCTestCase {
         XCTAssertEqual(base.events.all, ["lookup git", "run docker", "run npm", "run brew", "run brew", "lookup go", "run go"])
     }
 
+    func testSeededRootsRequestIsIndependentOfScanAndLateCancelledRequest() async throws {
+        let path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-PrivatePackage"
+        let roots = ["--store", "auto", "--gc", "--print-roots"]
+        let output = "/Users/PrivateUser/My project -> \(path)\n"
+        let base = FakeTools([{ line in
+            switch line {
+            case "nix-store --store auto --gc --print-dead": return ToolOutput(status: 0, stdout: path)
+            case "nix-store --store auto -q --size \(path)": return ToolOutput(status: 0, stdout: "987\n")
+            case "nix-store --store auto --gc --print-roots": return ToolOutput(status: 0, stdout: output, stderr: "PrivateWarning")
+            default: XCTFail("Unexpected call"); return nil
+            }
+        }])
+        let scan = RecordingTools(base)
+        _ = try await scan.run("nix-store", ["--store", "auto", "--gc", "--print-dead"])
+        _ = try await scan.run("nix-store", ["--store", "auto", "-q", "--size", path])
+        let seed = try XCTUnwrap(scan.finish())
+        let before = try report(seed)
+
+        let started = expectation(description: "First roots request started")
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let old = RecordingTools(Probe { tool, args, timeout in
+            XCTAssertEqual(tool, "nix-store")
+            XCTAssertEqual(args, roots)
+            XCTAssertEqual(timeout, .seconds(30))
+            started.fulfill()
+            for await _ in gate {}
+            return ToolOutput(status: 0, stdout: "/PrivateStale -> \(path)")
+        }, initialSession: seed)
+        let pending = Task { try await old.run("nix-store", roots, timeout: .seconds(30)) }
+        await fulfillment(of: [started], timeout: 5)
+        let current = RecordingTools(base, initialSession: seed)
+        let response = try await current.run("nix-store", roots, timeout: .seconds(30))
+        XCTAssertEqual(response.stdout, output)
+        XCTAssertEqual(response.stderr, "PrivateWarning")
+        let finished = try XCTUnwrap(current.finish())
+        XCTAssertNil(current.finish())
+        pending.cancel()
+        release.finish()
+        let late = try await pending.value
+        XCTAssertEqual(late.status, 0)
+        let cancelled = try XCTUnwrap(old.finish())
+        XCTAssertEqual(cancelled.calls.last?.status, .cancelled)
+        XCTAssertEqual(try report(cancelled).omissionCount, 1)
+        XCTAssertFalse(try report(cancelled).text.contains(" -> "))
+        XCTAssertEqual(try report(seed).text, before.text)
+        XCTAssertEqual(base.calls.count, 3)
+        XCTAssertEqual(finished.calls.map(\.argumentCount), [4, 5, 4])
+        let reviewed = try report(finished)
+        XCTAssertEqual(reviewed.omissionCount, 0)
+        XCTAssertEqual(reviewed.replacementCount, 5)
+        XCTAssertTrue(reviewed.text.contains("\n987\n"))
+        XCTAssertTrue(reviewed.text.hasSuffix(" -> \(try XCTUnwrap(Parse.paths(before.text).first))\n"))
+        XCTAssertFalse(String(reflecting: finished).contains("Private"))
+        XCTAssertFalse(String(reflecting: cancelled).contains("Private"))
+    }
+
     func testCapacityStopsCaptureWithoutChangingAnyResult() async throws {
         let path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-PrivatePackage\n"
         let output = String(repeating: path, count: 1_200)
         let base = FakeTools([{ _ in ToolOutput(status: 0, stdout: output) }])
         let scan = RecordingTools(base)
         for _ in 0..<35 {
-            let result = try await scan.run("nix-store", ["--gc", "--print-dead"])
+            let result = try await scan.run("nix-store", ["--store", "auto", "--gc", "--print-dead"])
             XCTAssertEqual(result.stdout, output)
         }
         let session = try XCTUnwrap(scan.finish())
@@ -180,6 +236,13 @@ final class RecordingToolsTests: XCTestCase {
         XCTAssertTrue(reviewed.text.contains("sample limit reached"))
         XCTAssertLessThanOrEqual(reviewed.text.utf8.count, 2_097_152)
         XCTAssertFalse(reviewed.text.contains("PrivatePackage"))
+
+        let request = RecordingTools(base, initialSession: session)
+        _ = try await request.run("nix-store", ["--store", "auto", "--gc", "--print-roots"], timeout: .seconds(30))
+        let capped = try XCTUnwrap(request.finish())
+        XCTAssertEqual(capped.omittedCalls, session.omittedCalls + 1)
+        XCTAssertEqual(try report(capped).omissionCount, reviewed.omissionCount + 1)
+        XCTAssertLessThanOrEqual(try report(capped).text.utf8.count, 2_097_152)
     }
 
     func testLanguageCachesUseThreeCustomLocationsThroughShellAndFake() async throws {

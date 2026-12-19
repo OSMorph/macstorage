@@ -2,9 +2,9 @@ import XCTest
 @testable import StorageCore
 
 final class DiagnosticsTests: XCTestCase {
-    // Handwritten examples of nix-store --gc --print-dead and -q --size as read by NixProvider.
-    private let dead = ["--gc", "--print-dead"]
-    private let sizes = ["-q", "--size"]
+    private let dead = ["--store", "auto", "--gc", "--print-dead"]
+    private let sizes = ["--store", "auto", "-q", "--size"]
+    private let roots = ["--store", "auto", "--gc", "--print-roots"]
     private let storeHash = "0123456789abcdfghijklmnpqrsvwxyz"
     private var path: String { "/nix/store/\(storeHash)-private-widget-1.2+doc" }
 
@@ -45,27 +45,153 @@ final class DiagnosticsTests: XCTestCase {
 
         var fresh = Diagnostics.Session()
         fresh.record("nix-store", dead, status: .exit(0), elapsed: .zero, stdout: another)
-        XCTAssertEqual(Parse.paths(try report(fresh).text), [paths[0]])
+        XCTAssertEqual(Parse.paths(try report(fresh).text), [try XCTUnwrap(paths.first)])
     }
 
-    func testOnlyExactScanInvocationsCanProduceSamples() throws {
+    func testDemoKeepsBothSizeRowsAndTheReviewedRedaction() throws {
+        let session = Demo.diagnostics()
+        let original = try report(session)
+        let edited = try report(session, words: "package")
+        let prefix = "/nix/store/" + String(repeating: "x", count: 31)
+        XCTAssertEqual(Parse.paths(original.text), [prefix + "1-package-1", prefix + "2-package-2"])
+        XCTAssertEqual(original.replacementCount, 4)
+        XCTAssertEqual(edited.replacementCount, 6)
+        XCTAssertFalse(edited.text.contains("package"))
+        for review in [original, edited] {
+            XCTAssertEqual(review.omissionCount, 1)
+            XCTAssertTrue(review.text.contains("Nix dead paths · 4 arguments · exit 0 · 12.000 s\n"))
+            XCTAssertTrue(review.text.contains("Nix sizes in bytes (2 paths) · 6 arguments · exit 0 · 4.000 s\n12582912\n4194304\n"))
+        }
+    }
+
+    func testOnlyExactLocalInvocationsCanProduceSamples() throws {
         var session = Diagnostics.Session()
         let otherCalls = [
-            dead + ["--extra"], Array(dead.reversed()), ["--gc"], ["--delete", path], ["--gc", "--print-roots"],
+            ["--gc", "--print-dead"], ["--gc", "--print-roots"], ["-q", "--size", path],
+            dead + ["--extra"], Array(dead.reversed()), ["--store", "auto", "--gc"], ["--store", "auto", "--delete", path],
+            ["--store", "other", "--gc", "--print-roots"], ["--store", "other", "--gc", "--print-dead"],
+            roots + ["PrivateSearch"], ["--gc", "--print-roots", "--store", "auto"], roots + ["--store", "auto"],
             sizes, sizes + [path, "/Users/Other Person"], sizes + [path, "--remote"], ["--query", "--size", path],
             sizes + Array(repeating: path, count: 1_001),
         ]
         for args in otherCalls {
-            session.record("nix-store", args, status: .exit(0), elapsed: .zero, stdout: "\(path)\n4039\n")
+            session.record("nix-store", args, status: .exit(0), elapsed: .zero, stdout: "\(path)\n4039\n/private -> \(path)\n")
         }
         session.record("/bin/nix-store", dead, status: .exit(0), elapsed: .zero, stdout: path)
+        session.record("/bin/nix-store", roots, status: .exit(0), elapsed: .zero, stdout: "/private -> \(path)")
         let reviewed = try report(session)
-        XCTAssertEqual(reviewed.omissionCount, otherCalls.count * 2 + 1)
+        XCTAssertEqual(reviewed.omissionCount, otherCalls.count * 3 + 2)
         XCTAssertEqual(reviewed.replacementCount, 0)
         XCTAssertFalse(reviewed.text.contains("Nix dead paths"))
+        XCTAssertFalse(reviewed.text.contains("Nix roots"))
         XCTAssertFalse(reviewed.text.contains("Nix sizes"))
+        XCTAssertFalse(String(reflecting: session).contains("PrivateSearch"))
         XCTAssertTrue(Parse.paths(reviewed.text).isEmpty)
         XCTAssertEqual(Parse.nixSizes(reviewed.text), 0)
+
+        for prefix in [[], ["--store", "other"], ["--store", "auto", "--store", "auto"]] {
+            var scan = Diagnostics.Session()
+            scan.record("nix-store", dead, status: .exit(0), elapsed: .zero, stdout: path)
+            scan.record("nix-store", prefix + ["-q", "--size", path], status: .exit(0), elapsed: .zero, stdout: "4039")
+            XCTAssertEqual(try report(scan).omissionCount, 1)
+            XCTAssertEqual(Parse.nixSizes(try report(scan).text), 0)
+        }
+    }
+
+    func testRootSamplesRoundTripWithSharedAliasesAndDistinctUTF8Links() throws {
+        let link = "/Users/PrivateUser/Work tree/Café/result"
+        let decomposed = link.decomposedStringWithCanonicalMapping
+        let escaped = #""/Volumes/PrivateDrive/Build \"Secret\"\\out""#
+        let other = paths(1)[0]
+        let rows = ["\(link) -> \(path)", "\"\(link)\" -> \(path)", "\(decomposed) -> \(path)",
+                    "\(escaped) -> \(path)", "{temp:98765} -> \(other)", "\"{temp:98765}\" -> \(other)"]
+        var session = Diagnostics.Session()
+        session.record("nix-store", dead, status: .exit(0), elapsed: .zero, stdout: path)
+        session.record("nix-store", roots, status: .exit(0), elapsed: .zero, stdout: rows.joined(separator: "\n"))
+        session.record("nix-store", roots, status: .exit(0), elapsed: .zero, stdout: "\(link) -> \(other)\n")
+        session.record("nix-store", sizes + [path], status: .exit(0), elapsed: .zero, stdout: "347")
+
+        let reviewed = try report(session)
+        let first = try XCTUnwrap(Parse.paths(reviewed.text).first)
+        let second = "/nix/store/" + String(repeating: "x", count: 31) + "2-package-2"
+        let samples = reviewed.text.split(separator: "\n").filter { $0.contains(" -> ") }
+        XCTAssertEqual(samples.count, 7)
+        XCTAssertTrue(reviewed.text.contains("Nix roots · 4 arguments · exit 0"))
+        XCTAssertTrue(reviewed.text.contains("/root-1 -> \(first)\n\"/root-1\" -> \(first)\n/root-2 -> \(first)\n"))
+        XCTAssertTrue(reviewed.text.contains(#""/root-3\"\\" -> "# + first))
+        XCTAssertTrue(reviewed.text.contains("/root-1 -> \(second)\n"))
+        let parsed = NixRoots.parse(samples.joined(separator: "\n"), home: "")
+        XCTAssertEqual(parsed.status, .complete)
+        XCTAssertEqual(parsed.groups.map(\.target), [first, second])
+        XCTAssertEqual(parsed.groups.map(\.directReferences), [3, 2])
+        XCTAssertEqual(parsed.groups.last?.roots.map(\.kind), [.other, .transient])
+        XCTAssertEqual(reviewed.replacementCount, 2 + 7 * 3)
+        XCTAssertEqual(reviewed.omissionCount, 0)
+        XCTAssertEqual(Parse.nixSizes(reviewed.text), 347)
+        let retained = String(reflecting: session)
+        for secret in ["PrivateUser", "Work tree", "Café", "PrivateDrive", "Secret", "{temp:98765}", storeHash, "private-widget"] {
+            XCTAssertFalse(reviewed.text.contains(secret))
+            XCTAssertFalse(retained.contains(secret))
+        }
+        XCTAssertFalse(reviewed.text.contains("98765"))
+    }
+
+    func testRootRowsMustParseUnambiguouslyWithinTheRawByteLimit() throws {
+        let suffix = " -> \(path)"
+        let link = "/" + String(repeating: "a", count: NixRoots.lineBytes.upperBound - suffix.utf8.count - 1)
+        let bad = ["", "{censored}" + suffix, "/Hidden -> /Ambiguous" + suffix, "\"/Broken\\q\"" + suffix,
+                   "\"/Extra\"junk" + suffix, "/Bad\tControl" + suffix, "/Hidden" + suffix + "/bin",
+                   "/Hidden" + suffix + "\r", link + "b" + suffix, "/" + String(repeating: "🧰", count: 5_000) + suffix]
+        var session = Diagnostics.Session()
+        session.record("nix-store", roots, status: .exit(0), elapsed: .zero, stdout: (bad + [link + suffix]).joined(separator: "\n"))
+        session.record("nix-store", sizes + [path], status: .exit(0), elapsed: .zero, stdout: "356")
+        let reviewed = try report(session)
+        XCTAssertTrue(reviewed.text.contains("Output omitted (\(bad.count) rows)\n/root-1 -> /nix/store/"))
+        XCTAssertEqual(reviewed.replacementCount, 3)
+        XCTAssertEqual(reviewed.omissionCount, bad.count + 1)
+        XCTAssertEqual(Parse.nixSizes(reviewed.text), 0)
+        XCTAssertFalse(reviewed.text.contains("Hidden"))
+        XCTAssertFalse(reviewed.text.contains("🧰"))
+    }
+
+    func testMultilineRootOmissionsCountPhysicalRowsWithoutSpendingAliases() throws {
+        let targets = paths(2)
+        let hidden = "/Invented -> \(targets[0])"
+        let rows = [
+            "/Before -> \(path)",
+            "\"/Private", hidden, "/end\" -> \(path)",
+            "\"/Private/" + String(repeating: "x", count: 20_000), #"/escaped\""#, "", hidden, #"/end\\" -> invalid"#,
+            "\"/After\" -> \(targets[1])",
+            "\"/Unclosed -> \(path)", hidden,
+        ]
+        var session = Diagnostics.Session()
+        session.record("nix-store", roots, status: .exit(0), elapsed: .zero, stdout: rows.joined(separator: "\n"))
+        session.record("nix-store", roots, status: .exit(0), elapsed: .zero, stdout: "/After -> \(targets[1])\n")
+        let reviewed = try report(session)
+        let prefix = "/nix/store/" + String(repeating: "x", count: 31)
+        XCTAssertTrue(reviewed.text.contains("Output omitted (10 rows)\n/root-1 -> \(prefix)1-package-1\n\"/root-2\" -> \(prefix)2-package-2\n"))
+        XCTAssertTrue(reviewed.text.hasSuffix("/root-2 -> \(prefix)2-package-2\n"))
+        XCTAssertEqual(reviewed.omissionCount, 10)
+        XCTAssertEqual(reviewed.replacementCount, 9)
+    }
+
+    func testCappedRootRowsSpendNeitherLinkNorTargetAliases() throws {
+        let targets = paths(2)
+        var session = Diagnostics.Session()
+        // 1,000 plain 65-byte examples plus 8 quoted 67-byte examples fit exactly.
+        let plain = String(repeating: "/Private -> \(path)\n", count: 1_000)
+        let quoted = String(repeating: "\"/Private\" -> \(path)\n", count: 8)
+        session.record("nix-store", roots, status: .exit(0), elapsed: .zero,
+                       stdout: plain + quoted + "/Dropped -> \(targets[0])\n/Private -> \(path)")
+        session.record("nix-store", roots, status: .exit(0), elapsed: .zero, stdout: "/Next -> \(targets[1])")
+        let reviewed = try report(session)
+        let samples = reviewed.text.split(separator: "\n").filter { $0.contains(" -> ") }
+        XCTAssertEqual(samples.count, 1_009)
+        XCTAssertEqual(samples.dropLast().reduce(0) { $0 + $1.utf8.count + 1 }, 65_536)
+        XCTAssertTrue(reviewed.text.hasSuffix("/root-2 -> /nix/store/" + String(repeating: "x", count: 31) + "2-package-2\n"))
+        XCTAssertTrue(reviewed.text.contains("Output omitted (2 rows) · sample limit reached"))
+        XCTAssertEqual(reviewed.omissionCount, 2)
+        XCTAssertEqual(reviewed.replacementCount, 1_009 * 3)
     }
 
     func testUnknownAndNonNixOutputIsNeverRetained() throws {
@@ -106,14 +232,17 @@ final class DiagnosticsTests: XCTestCase {
         var session = Diagnostics.Session()
         for status: ToolCall.Status in [.exit(9), .failed, .cancelled, .missing] {
             session.record("nix-store", dead, status: status, elapsed: .seconds(1), stdout: path + "\nerrorSentinel")
+            session.record("nix-store", roots, status: status, elapsed: .zero, stdout: "/private -> \(path)")
         }
+        session.record("nix-store", roots, status: .exit(0), elapsed: .zero, timedOut: true, stdout: "/private -> \(path)")
+        session.record("nix-store", roots, status: .exit(0), elapsed: .zero, truncated: true, stdout: "/private -> \(path)")
         session.record("nix-store", dead, status: .exit(0), elapsed: .zero, timedOut: true, stdout: path)
         session.record("nix-store", dead, status: .exit(0), elapsed: .zero, truncated: true, stdout: path + "\n" + path)
         session.record("nix-store", sizes + [path], status: .exit(0), elapsed: .zero, truncated: true, stdout: "12345")
         session.record("git", [], status: .installed, elapsed: .zero)
         session.record("go", [], status: .missing, elapsed: .zero)
         let reviewed = try report(session)
-        XCTAssertEqual(reviewed.omissionCount, 12)
+        XCTAssertEqual(reviewed.omissionCount, 18)
         XCTAssertEqual(reviewed.replacementCount, 0)
         for label in ["exit 9", "failed", "cancelled", "not installed", "timed out", "truncated", "Git · 0 arguments · installed"] {
             XCTAssertTrue(reviewed.text.contains(label))
@@ -153,7 +282,7 @@ final class DiagnosticsTests: XCTestCase {
         let reviewed = try report(session)
         XCTAssertEqual(reviewed.omissionCount, 0)
         XCTAssertEqual(Parse.paths(reviewed.text).count, 1_000)
-        XCTAssertTrue(reviewed.text.contains("Nix sizes in bytes (1000 paths)"))
+        XCTAssertTrue(reviewed.text.contains("Nix sizes in bytes (1000 paths) · 1004 arguments"))
         XCTAssertTrue(reviewed.text.hasSuffix(rows + "\n"))
         XCTAssertEqual(Parse.nixSizes(reviewed.text), Int64.max)
     }

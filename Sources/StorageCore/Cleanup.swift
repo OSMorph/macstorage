@@ -92,6 +92,9 @@ public enum StepOutcome: Codable, Equatable, Sendable {
     case notRun(reason: String)
     case failed(error: String)
 
+    /// The journal stores this failure until the step's outcome is known.
+    package static let interruptedMessage = "The app quit while this step was running, so its outcome wasn't recorded. Scan again to see what's left."
+
     /// Start the app's advice on a new line after the tool's diagnostic.
     public static func failedWithPossibleRemovals(_ diagnostic: String) -> Self {
         .failed(error: diagnostic + "\nThe tool may have removed some targets before it failed. Scan again to see what's left.")
@@ -249,6 +252,13 @@ public struct RunRecord: Codable, Equatable, Identifiable, Sendable {
             trashed = try c.decode([TrashEntry].self, forKey: .trashed)
             leftAlone = try c.decodeIfPresent([String].self, forKey: .leftAlone) ?? []
             cacheSizes = try c.decodeIfPresent(CacheSizes.self, forKey: .cacheSizes)
+        }
+
+        /// The command evidence retained in History's compact copy.
+        package var compactCommands: [String] {
+            guard executed.count > 3 || executed.contains(where: { $0.count > 2_000 }) else { return executed }
+            return executed.prefix(3).map { $0.count > 2_000 ? String($0.prefix(2_000)) + " …" : $0 }
+                + (executed.count > 3 ? ["… and \(plural(executed.count - 3, "more command")) (see the receipt)"] : [])
         }
 
         /// "Done", "Partly done", "Partly done (some left alone)", "Skipped", "Not run" or "Failed".

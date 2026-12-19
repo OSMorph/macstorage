@@ -57,3 +57,11 @@ owners-nix-partial
 owners-nix-failed
 owners-nix-empty
 owners-nix-rescan
+
+# R5 scan comparisons
+overview-first-scan
+overview-legacy-scan
+overview-disk-unmeasured
+history-item-changes
+history-owner-gap
+history-incomparable

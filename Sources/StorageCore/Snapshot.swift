@@ -31,13 +31,15 @@ public struct Snapshot: Codable, Equatable, Sendable {
         self.folders = folders
     }
 
-    /// Space on the Data volume that no owner accounts for, or nil when the Data volume
-    /// wasn't measured.
+    /// Space on the Data volume no owner accounts for, when both readings are usable.
     public var unattributed: Int64? {
-        disk.dataVolumeUsed.map { used in
-            // Subtract each nonnegative contribution so even overlapping sizes cannot overflow.
-            owners.lazy.filter { !$0.isOwnVolume }.reduce(used) { max(0, $0 - $1.hostOnDisk) }
-        }
+        guard disk.isValid, let used = disk.dataVolumeUsed, used >= 0, used <= disk.used else { return nil }
+        // Only the macOS volumes have independent readings. Nix stores NAR estimates and a derived remainder.
+        let volumes = owners.lazy.filter { $0.isOwnVolume && $0.hostSizeUnknown != true }
+            .flatMap(\.items).filter { $0.kind == .macOSVolume }.compactMap(\.onDisk.bytes)
+        guard let other = volumes.byteTotal, other <= disk.used - used else { return nil }
+        // Subtract each nonnegative contribution so even overlapping sizes cannot overflow.
+        return owners.lazy.filter { !$0.isOwnVolume }.reduce(used) { max(0, $0 - $1.hostOnDisk) }
     }
 
     public func owner(_ id: String) -> Owner? { owners.first { $0.id == id } }
@@ -83,20 +85,28 @@ public struct Snapshot: Codable, Equatable, Sendable {
 public struct DiskUsage: Codable, Equatable, Sendable {
     public var total: Int64
     public var free: Int64
+    /// Whether both values were reported. Older scans stored zero for a failed read.
+    public private(set) var capacityMeasured: Bool?
     /// Space macOS can free on its own when needed (caches it manages, purgeable snapshots).
     public var purgeable: Int64
     /// Used space on the Data volume (where the user's files and caches live), or nil when
     /// it couldn't be measured.
     public var dataVolumeUsed: Int64?
 
-    public init(total: Int64, free: Int64, purgeable: Int64, dataVolumeUsed: Int64?) {
-        self.total = total
-        self.free = free
+    public init(total: Int64?, free: Int64?, purgeable: Int64, dataVolumeUsed: Int64?) {
+        capacityMeasured = total != nil && free != nil
+        self.total = total ?? 0
+        self.free = free ?? 0
         self.purgeable = purgeable
         self.dataVolumeUsed = dataVolumeUsed
     }
 
-    public var used: Int64 { total - free }
+    public var isValid: Bool {
+        total > 0 && free >= 0 && free <= total && (capacityMeasured ?? (free > 0))
+    }
+
+    /// Only meaningful when `isValid`. Keep the nonoptional byte count for saved summaries.
+    public var used: Int64 { isValid ? total - free : 0 }
 }
 
 /// One line of the Scan coverage view: what was measured, skipped or denied, and why.

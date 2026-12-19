@@ -151,13 +151,7 @@ struct Inspector: View {
                     Text("All owners").font(.title3.weight(.semibold))
                     Text("\(plural(snapshot.owners.count, "owner")) · \(accounting.attributedText) attributed").foregroundStyle(.secondary)
                     Callout("Pick an owner in the map or the list (Return opens it) to see what it's made of, the recommendation, and the exact command or action.")
-                    let unattributed = formatBytes(accounting.unattributedOnDisk)
-                    let otherVolumes = snapshot.disk.dataVolumeUsed == nil ? " It includes other volumes: this scan didn't measure the Data volume." : ""
-                    Callout(snapshot.isPartial
-                            ? "\(unattributed) not scanned or attributed yet: this scan stopped before \(snapshot.unfinishedAreas.joined(separator: ", ")) finished, and it doesn't look outside your home folder.\(otherVolumes)"
-                            : snapshot.disk.dataVolumeUsed == nil
-                            ? "\(unattributed) not attributed yet, including other volumes: this scan didn't measure the Data volume."
-                            : "\(unattributed) not attributed yet: space on the Data volume no owner accounts for, mostly because this scan didn't look outside your home folder, plus local snapshots.") {
+                    Callout(attributionNote) {
                         Button("See scan coverage") { model.section = .coverage }.buttonStyle(.link)
                     }
                 }
@@ -166,6 +160,20 @@ struct Inspector: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .onChange(of: model.selectedItemID) { showTargets = false }
+    }
+
+    private var attributionNote: String {
+        guard let bytes = accounting.unattributedOnDisk else {
+            return "Unattributed space is unknown because this scan has no reliable disk capacity reading."
+        }
+        let size = formatBytes(bytes)
+        let otherVolumes = " This includes other volumes because the Data volume reading was missing or inconsistent."
+        if snapshot.isPartial {
+            return "\(size) not scanned or attributed yet: this scan stopped before \(snapshot.unfinishedAreas.joined(separator: ", ")) finished, and it doesn't look outside your home folder."
+                + (snapshot.unattributed == nil ? otherVolumes : "")
+        }
+        if snapshot.unattributed == nil { return "\(size) not attributed yet." + otherVolumes }
+        return "\(size) not attributed yet: space on the Data volume no owner accounts for, mostly because this scan didn't look outside your home folder, plus local snapshots."
     }
 
     @ViewBuilder

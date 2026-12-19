@@ -144,9 +144,9 @@ extension View {
     /// Marks this view for the screenshot tour, which checks the marker is on screen before a
     /// shot. Only under `--demo --snapshots`: the marker is invisible, takes no clicks and is
     /// hidden from accessibility. Otherwise this adds nothing.
-    @ViewBuilder func snapshotMarker(_ name: String) -> some View {
+    @ViewBuilder func snapshotMarker(_ name: String, evidence: @autoclosure () -> SnapshotTour.Evidence? = nil) -> some View {
         if SnapshotTour.isActive {
-            background(SnapshotMarker(name: name).accessibilityHidden(true).allowsHitTesting(false))
+            background(SnapshotMarker(name: name, evidence: evidence()).accessibilityHidden(true).allowsHitTesting(false))
         } else {
             self
         }
@@ -155,13 +155,18 @@ extension View {
 
 struct SnapshotMarker: NSViewRepresentable {
     let name: String
+    let evidence: SnapshotTour.Evidence?
     func makeNSView(context: Context) -> SnapshotMarkerView { SnapshotMarkerView() }
-    func updateNSView(_ view: SnapshotMarkerView, context: Context) { view.name = name }
+    func updateNSView(_ view: SnapshotMarkerView, context: Context) {
+        view.name = name
+        view.evidence = evidence
+    }
 }
 
 /// An empty view the tour finds in the window's view hierarchy.
 final class SnapshotMarkerView: NSView {
     var name = ""
+    var evidence: SnapshotTour.Evidence?
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
@@ -169,7 +174,7 @@ final class SnapshotMarkerView: NSView {
 /// each, for automated QA. Each shot waits, up to a deadline, until its screen is on display and
 /// the app is in the state it shows. Anything else fails the tour instead of being saved.
 ///
-/// Each pass shows receipts, cache changes, diagnostics and Nix roots, then walks the sample Mac.
+/// Each pass shows receipts, cache changes, diagnostics, Nix roots and scan comparisons, then walks the sample Mac.
 /// Each scenario begins with `start()` for a fresh model and calls `shot` with the expected surface and state.
 @MainActor
 struct SnapshotTour {
@@ -187,16 +192,19 @@ struct SnapshotTour {
     static let isActive = LaunchOptions.current.demo && LaunchOptions.current.snapshots != nil
     static let deadline: Duration = .seconds(30)
     private static let inspectorWidth: CGFloat = 300
-    /// The markers RootView puts on its content: exactly one shows at a time.
-    static let roots = Set(AppSection.allCases.map(\.rawValue) + ["welcome"])
-    private static let cacheMarkers: Set<String> = ["cache-growth", "cleanup-growth", "owner-growth",
-                                                    "cache-single", "cache-pending", "cache-unmeasured"]
+    private static let walkthroughRows: Set<String> = ["scan-history", "scan-event", "scan-items", "scan-latest-run"]
+
+    /// Keep rendered identity separate from marker names, which appear in tour diagnostics.
+    enum Evidence: Equatable {
+        case comparison(Date, Date)
+        case run(UUID)
+    }
 
     /// What a shot captures.
     enum Surface {
         /// The main window's content with no sheet attached, showing this root (a section or
-        /// "welcome") and at least the other markers listed.
-        case window(String, also: Set<String> = [])
+        /// "welcome"). Other rows on the same page can stay mounted outside the viewport.
+        case window(String, also: Set<String> = [], allowing: Set<String> = [])
         /// The sheet attached to the main window, showing this marker and no other.
         case sheet(String)
     }
@@ -232,6 +240,7 @@ struct SnapshotTour {
                 try await tour.caches()
                 try await tour.diagnostics()
                 try await tour.nixRoots()
+                try await tour.scanExamples()
                 try await tour.start()
                 try await tour.walk()
             }
@@ -285,11 +294,17 @@ struct SnapshotTour {
     /// Starts a pass or scenario afresh: no sheet, a new demo model (the sample scan and history,
     /// the usual ticks, nothing picked, selected or opened) and the window at the pass's size.
     func start(_ scenario: Demo.Scenario? = nil, cacheScenario: Demo.CacheScenario? = nil,
-               nixScenario: Demo.NixScenario? = nil) async throws {
+               nixScenario: Demo.NixScenario? = nil, scanScenario: Demo.ScanScenario? = nil) async throws {
         model.sheet = nil
-        slot.model = AppModel(demo: true, scenario: scenario, cacheScenario: cacheScenario, nixScenario: nixScenario)
+        slot.model = AppModel(demo: true, scenario: scenario, cacheScenario: cacheScenario,
+                              nixScenario: nixScenario, scanScenario: scanScenario)
         window.setContentSize(size)
-        _ = try await waitFor(.window("overview"), "start\(suffix)", settle: .milliseconds(300)) { model.sheet == nil && model.section == .overview }
+        let overview = Surface.window("overview", allowing: ["scan-compare", "scan-digest", "scan-first", "scan-legacy", "scan-disk-gap"])
+        _ = try await waitFor(overview, "start\(suffix)", settle: .milliseconds(300)) { model.sheet == nil && model.section == .overview }
+    }
+
+    private var navigationSettled: Bool {
+        model.sheet == nil && !model.openComparison && model.openRunID == nil && model.openCacheID == nil
     }
 
     /// For `--check-missing-sheet`: asks for the preview sheet without opening it. The shot must
@@ -311,8 +326,8 @@ struct SnapshotTour {
             ("results-failed", .failed, .sheet("results")),
             ("results-trash-confirm", .example, .sheet("trash-confirm")),
             ("results-after-trash", .exampleAfterTrash, .sheet("after-trash")),
-            ("history-receipt-open", .exampleAfterTrash, .window("history", also: ["receipt-open"])),
-            ("history-receipt-partial", .partialReceipt, .window("history", also: ["receipt-partial"])),
+            ("history-receipt-open", .exampleAfterTrash, .window("history", also: ["scan-latest-run", "receipt-open"])),
+            ("history-receipt-partial", .partialReceipt, .window("history", also: ["scan-latest-run", "receipt-partial"])),
         ]
         for c in cases {
             let name = c.state + suffix, run = Demo.exampleRun(c.scenario)
@@ -326,7 +341,9 @@ struct SnapshotTour {
             } else {
                 model.sheet = .results(loaded)
             }
-            let shown = { inHistory ? model.sheet == nil && model.history.runs == [run] : model.sheet == .results(run) }
+            let shown = {
+                inHistory ? navigationSettled && model.section == .history && model.history.runs == [run] : model.sheet == .results(run)
+            }
             if confirm {
                 // Opened on results already showing, as the button does; nothing is ticked.
                 _ = try await waitFor(.sheet("results"), name, settle: .milliseconds(300)) { shown() && model.confirmingTrashRunID == nil }
@@ -368,7 +385,7 @@ struct SnapshotTour {
                 throw Failure(description: "\(state)\(suffix): unexpected cache observations or advice")
             }
             func ready(_ section: AppSection) -> Bool {
-                model.section == section && model.sheet == nil && model.openCacheID == nil && model.openRunID == nil
+                model.section == section && navigationSettled
                     && model.cacheChanges == [change] && model.picks.isEmpty
                     && (!growth || model.selected == [item, "go/goModuleCache"])
             }
@@ -378,7 +395,8 @@ struct SnapshotTour {
             }
             model.showCacheHistory(item)
             guard model.openCacheID == item else { throw Failure(description: "\(state)\(suffix): wrong cache requested") }
-            try await shot(state, .window("history", also: [marker])) { ready(.history) }
+            let history = Surface.window("history", also: [marker], allowing: ["scan-history", "scan-event", "scan-latest-run"])
+            try await shot(state, history) { ready(.history) }
             if growth {
                 model.show(owner: change.ownerID, item: change.id)
                 try await shot("owners-cache-growth", .window("owners", also: ["owner-growth"])) {
@@ -525,17 +543,104 @@ struct SnapshotTour {
         }
     }
 
+    private func scanExamples() async throws {
+        try await start(scanScenario: .firstScan)
+        try await shot("overview-first-scan", .window("overview", also: ["scan-first"])) {
+            model.isFirstSavedScan && model.latestComparison == nil && model.history.scans.count == 1
+        }
+        try await start(scanScenario: .legacy)
+        try await shot("overview-legacy-scan", .window("overview", also: ["scan-legacy", "scan-compare"])) {
+            guard let pair = model.latestComparison else { return false }
+            return pair.earlier.items == nil && pair.later.items != nil && pair.digest.findings.isEmpty && pair.diskDelta == 11_100_000_000
+        }
+        try await start(scanScenario: .diskUnmeasured)
+        try await shot("overview-disk-unmeasured", .window("overview", also: ["scan-disk-gap", "scan-compare"])) {
+            guard let pair = model.latestComparison else { return false }
+            return model.snapshot?.disk.isValid == false && pair.diskDelta == nil && pair.digest.findings.first?.text == "Go grew by 1.1 GB."
+        }
+        try await start(scanScenario: .ownerGap)
+        model.selectedOwnerID = "go"
+        model.section = .history
+        try await shot("history-owner-gap", .window("history", also: ["scan-history", "scan-owner-gap"])) {
+            let points = model.history.series(ownerID: "go")
+            return model.selectedOwnerID == "go" && model.scanFrom == 2 && model.scanTo == 3 && navigationSettled
+                && points.map(\.index) == [0, 2, 3] && !model.history.scans[1].ownerIDs.contains("go")
+                && points.map(\.value) == [900_000_000, 900_000_000, 2_000_000_000]
+                && points.map(\.isAlone) == [true, false, false]
+                && points[0].segment != points[1].segment && points[1].segment == points[2].segment
+        }
+        try await start(scanScenario: .incomparable)
+        model.section = .history
+        try await shot("history-incomparable", .window("history", also: ["scan-history", "scan-incomparable"])) {
+            guard let pair = model.historyComparison, pair == model.latestComparison, !pair.itemChanges.isEmpty else { return false }
+            return pair.diskDelta == nil && pair.legacyText == nil && pair.digest.findings.isEmpty && pair.digest.gapCount > 0
+                && pair.owners.allSatisfy { $0.delta == nil } && pair.itemChanges.allSatisfy { $0.delta == nil }
+        }
+    }
+
+    /// Exercise both picker bindings while History is visible. Overview stays on the saved pair.
+    private func compareScans(_ full: Snapshot, defaults: Set<String>) async throws {
+        let scans = model.history.scans
+        guard scans.count == 9, let pair = model.latestComparison, pair.earlier == scans[7], pair.later == scans[8],
+              full.date == Demo.scanDate, pair.later.date == full.date, pair.earlier.date == full.date.addingTimeInterval(-7 * 86_400),
+              pair.earlierLabel == pair.earlier.date.formatted(date: .abbreviated, time: .omitted),
+              pair.laterLabel == full.date.formatted(date: .abbreviated, time: .omitted),
+              pair.earlier.used == 470_000_000_000, pair.later.used == 482_700_000_000,
+              pair.diskDelta == 12_700_000_000, pair.diskText == "12.7 GB more used on your Mac",
+              pair.digest.findings.first?.text == "Go grew by 2.3 GB. Its build cache grew by 2.1 GB.",
+              pair.owners.first(where: { $0.id == "go" })?.delta == 2_300_000_000,
+              pair.itemChanges.first(where: { $0.id == "go/goBuildCache" })?.delta == 2_100_000_000,
+              pair.itemChanges.first(where: { $0.id == "node/npmCache" })?.delta == 600_000_000,
+              pair.itemChanges.first(where: { $0.id == "node/pnpmStore" })?.before == .notListed,
+              let run = model.history.runs.first, pair.notes.map(\.itemID) == ["go/goBuildCache"],
+              pair.notes.first?.date == run.started, run.started == pair.earlier.date.addingTimeInterval(20 * 60),
+              pair.notes.first?.text == "Build cache cleaned on \(run.started.formatted(.dateTime.month(.abbreviated).day()))" else {
+            throw Failure(description: "history\(suffix): unexpected saved dates, changes or cleanup")
+        }
+        func ready(_ section: AppSection, _ from: Int, _ to: Int) -> Bool {
+            model.section == section && navigationSettled && model.selected == defaults && model.picks.isEmpty
+                && model.latestComparison == pair && model.scanFrom == from && model.scanTo == to
+        }
+        let top = Surface.window("history", also: ["scan-history"], allowing: Self.walkthroughRows)
+        model.section = .history
+        _ = try await waitFor(top, "initial dates\(suffix)", settle: .milliseconds(300)) {
+            ready(.history, 7, 8) && model.historyComparison == pair
+        }
+        model.scanTo = 7
+        _ = try await waitFor(.window("history", allowing: ["scan-latest-run"]), "same date\(suffix)", settle: .milliseconds(300)) {
+            ready(.history, 7, 7) && model.historyComparison == nil
+        }
+        model.scanFrom = 6
+        func earlierPair() -> Bool {
+            guard let earlier = model.historyComparison else { return false }
+            return earlier.earlier == scans[6] && earlier.later == scans[7] && earlier.diskDelta == 12_000_000_000 && earlier.notes.isEmpty
+        }
+        let earlier = Surface.window("history", also: ["scan-history"], allowing: ["scan-latest-run"])
+        _ = try await waitFor(earlier, "earlier dates\(suffix)", settle: .milliseconds(300)) { ready(.history, 6, 7) && earlierPair() }
+        model.section = .overview
+        try await shot("overview", .window("overview", also: ["scan-digest", "scan-compare"])) { ready(.overview, 6, 7) && earlierPair() }
+        model.compareScans()
+        guard model.openComparison else { throw Failure(description: "history\(suffix): Compare scans didn't request navigation") }
+        let latest = { ready(.history, 7, 8) && model.historyComparison == pair }
+        try await shot("history", top, latest)
+        let items = Surface.window("history", also: ["scan-event", "scan-items"], allowing: Self.walkthroughRows)
+        try await shot("history-item-changes", items, latest)
+    }
+
     /// Every section, a stopped first scan, then a cleanup from picks through to History.
     private func walk() async throws {
-        for section in AppSection.allCases {
+        guard let full = model.snapshot else { throw Failure(description: "the demo has no scan") }
+        let defaults = Set(full.owners.flatMap(\.items).filter { $0.tier == .safe && $0.isAutomaticCleanup }.map(\.id))
+        try await compareScans(full, defaults: defaults)
+        for section in AppSection.allCases where section != .overview && section != .history {
             model.section = section
             try await shot(section.rawValue, .window(section.rawValue, also: section == .coverage ? ["diagnostics-button"] : [])) {
-                (section != .cleanup || model.cacheChanges.isEmpty) && (section != .coverage || model.canOpenDiagnostics)
+                model.selected == defaults && model.picks.isEmpty && (section != .cleanup || model.cacheChanges.isEmpty)
+                    && (section != .coverage || model.canOpenDiagnostics)
             }
         }
         // What a first scan stopped early looks like: some areas finished, the rest not, and
         // no cleanup yet. Taken before the demo cleanup so the two states don't mix.
-        guard let full = model.snapshot else { throw Failure(description: "the demo has no scan") }
         var partial = full
         partial.owners.removeAll { ["docker", "git"].contains($0.id) }
         partial.folders = [:]
@@ -543,10 +648,20 @@ struct SnapshotTour {
         partial.coverage += ["Container engines", "Git checkouts", "Folder sizes"].map { CoverageEntry(area: $0, status: .stopped, detail: "Not finished: the scan was stopped.") }
         model.setSnapshot(partial)
         model.section = .overview
-        try await shot("overview-partial-scan", .window("overview")) { model.snapshot?.isPartial == true }
+        func unbound() -> Bool { model.latestComparison == nil && !model.isFirstSavedScan && model.scanForecast == nil }
+        try await shot("overview-partial-scan", .window("overview")) { model.snapshot?.isPartial == true && unbound() }
         model.section = .coverage
-        try await shot("coverage-partial-scan", .window("coverage")) { model.snapshot?.isPartial == true }
+        try await shot("coverage-partial-scan", .window("coverage", also: ["diagnostics-button"])) { model.snapshot?.isPartial == true }
         model.setSnapshot(full)
+        model.section = .overview
+        _ = try await waitFor(.window("overview"), "replaced scan\(suffix)", settle: .milliseconds(300)) {
+            model.snapshot == full && unbound()
+        }
+        // Replacing a snapshot doesn't make it a saved scan. Reload the actual walkthrough.
+        try await start()
+        guard model.snapshot == full, model.latestComparison != nil, model.selected == defaults, model.picks.isEmpty else {
+            throw Failure(description: "missing saved walkthrough or changed defaults")
+        }
         model.section = .folders
         model.openFolder("~/Library")
         model.selectedFolder = "Caches"
@@ -576,7 +691,9 @@ struct SnapshotTour {
         guard case .results(let run)? = model.sheet else { throw Failure(description: "sheet-results: the results closed") }
         model.sheet = nil
         model.section = .history
-        try await shot("history-after-cleanup", .window("history")) { model.history.runs.first?.id == run.id }
+        try await shot("history-after-cleanup", .window("history", also: ["scan-latest-run"], allowing: Self.walkthroughRows)) {
+            navigationSettled && model.history.runs.first?.id == run.id && model.cleaned["go/goModuleCache"] == run.id
+        }
         model.show(owner: "go", item: "go/goModuleCache")
         try await shot("owners-cleaned-item", .window("owners")) { model.selectedItemID == "go/goModuleCache" && model.actedOn.contains("go/goModuleCache") }
         model.section = .overview
@@ -650,7 +767,7 @@ struct SnapshotTour {
     }
 
     /// The view showing `surface` now, with its appearance, or why it isn't showing.
-    /// Only the wait loop may adjust the inspector. The post-capture check never moves it.
+    /// Only the wait loop may adjust the inspector or scroll to evidence.
     private func check(_ surface: Surface, preparing: Bool = false) -> Result<Shown, Failure> {
         func fail(_ problem: String) -> Result<Shown, Failure> { .failure(Failure(description: problem)) }
         guard window.isVisible, let content = window.contentView else { return fail("the main window isn't showing") }
@@ -673,33 +790,53 @@ struct SnapshotTour {
         guard view.bounds.size == hostSize else { return fail("the sheet's content is \(view.bounds.size), not \(hostSize)") }
         let markers = Self.views(SnapshotMarkerView.self, in: view)
         let found = Set(markers.map { $0.name })
-        let expected: Set<String>, unexpected: Set<String>
+        let expected: Set<String>, allowed: Set<String>, anchors: Set<String>
         switch surface {
-        case .window(let root, let also):
-            expected = also.union(root == "cleanup" ? [root, "cleanup-preview-button"] : [root])
-            unexpected = found.intersection(Self.roots.union(Self.cacheMarkers)).subtracting(expected)
+        case .window(let root, let also, let allowing):
+            guard root == (model.snapshot == nil ? "welcome" : model.section.rawValue) else { return fail("the model isn't showing \(root)") }
+            anchors = root == "cleanup" ? also.union(["cleanup-preview-button"]) : also
+            expected = anchors.union([root])
+            allowed = expected.union(allowing)
         case .sheet(let marker):
             expected = [marker]
-            unexpected = found.subtracting(expected)
+            allowed = expected
+            anchors = []
         }
-        guard expected.isSubset(of: found), unexpected.isEmpty else { return fail("showing \(found.sorted()), expected \(expected.sorted())") }
-        // A second suggestion on Go modules would have the same marker name.
-        guard markers.filter({ Self.cacheMarkers.contains($0.name) }).count <= 1 else { return fail("multiple cache observations showing") }
-        var nix = Set<String>()
+        guard markers.count == found.count, expected.isSubset(of: found), found.isSubset(of: allowed) else {
+            return fail("showing \(markers.map(\.name).sorted()), expected \(expected.sorted())")
+        }
         for marker in markers {
             let name = marker.name
-            if name.hasPrefix("owners-nix-") {
-                guard expected.contains(name), nix.insert(name).inserted else { return fail("unexpected or duplicate \(name)") }
-                if name == "owners-nix-width", marker.bounds.width != Self.inspectorWidth {
-                    if preparing { narrowInspector(marker) }
-                    return fail("inspector width is \(marker.bounds.width), expected \(Self.inspectorWidth)")
+            if name == "scan-history" {
+                guard let pair = model.historyComparison, marker.evidence == .comparison(pair.earlier.date, pair.later.date) else {
+                    return fail("the displayed comparison dates are stale")
                 }
-            } else if name != "cleanup-preview-button", name != "diagnostics-button", !Self.cacheMarkers.contains(name) {
+            }
+            if name == "scan-latest-run" {
+                guard let id = model.history.runs.first?.id, marker.evidence == .run(id) else {
+                    return fail("the displayed cleanup is stale")
+                }
+            }
+            guard anchors.contains(name) else {
+                // The section or sheet may extend beyond its viewport. Other mounted rows can be offscreen.
+                if expected.contains(name), marker.bounds.isEmpty || marker.bounds.intersection(marker.visibleRect).isEmpty {
+                    return fail("\(name) isn't visible")
+                }
                 continue
             }
-            // A scroll view can keep an entire offscreen row mounted.
-            guard !marker.bounds.isEmpty, marker.visibleRect.contains(marker.bounds) else {
-                if preparing, name == "owners-nix-filtered" { _ = marker.scrollToVisible(marker.bounds) }
+            if name == "owners-nix-width", marker.bounds.width != Self.inspectorWidth {
+                if preparing { narrowInspector(marker) }
+                return fail("inspector width is \(marker.bounds.width), expected \(Self.inspectorWidth)")
+            }
+            // A receipt can extend past the window. Require its start and the whole run summary.
+            let bounds = name.hasPrefix("receipt-")
+                ? marker.bounds.divided(atDistance: 20, from: marker.isFlipped ? .minYEdge : .maxYEdge).slice
+                : marker.bounds
+            guard !bounds.isEmpty, marker.visibleRect.contains(bounds) else {
+                if preparing, name == "owners-nix-filtered" || name == "scan-items" || name == "scan-event"
+                    || anchors == ["scan-latest-run"] || expected.contains("overview") {
+                    _ = marker.scrollToVisible(marker.bounds)
+                }
                 return fail("\(name) isn't fully visible")
             }
         }

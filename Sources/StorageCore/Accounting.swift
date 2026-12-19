@@ -1,7 +1,7 @@
 import Foundation
 
 extension Sequence where Element == Int64 {
-    /// Sum nonnegative byte counts, returning nil if the total exceeds Int64.
+    /// Return nil if any addition overflows Int64. Legacy summary matching also uses signed readings.
     var byteTotal: Int64? {
         var total: Int64 = 0
         for bytes in self {
@@ -93,9 +93,17 @@ public struct Accounting: Sendable {
         }.count
     }
 
-    /// Your own data, on disk (nothing estimated).
-    public var reviewOnDisk: Int64 {
-        allItems.filter { $0.tier == .review }.compactMap(\.onDisk.bytes).reduce(0, +)
+    /// Review data on the Mac, excluding VM contents and their disk files. Nil if none was listed.
+    public var reviewOnDisk: Measure? {
+        var sizes: [Measure] = []
+        for owner in snapshot.owners where owner.hostBytes == nil && owner.hostSizeUnknown != true {
+            for item in owner.hostItems where item.tier == .review { sizes.append(item.onDisk) }
+        }
+        guard !sizes.isEmpty else { return nil }
+        let known = sizes.compactMap(\.bytes)
+        guard !known.isEmpty else { return sizes.contains(.unknown) ? .unknown : .notMeasured }
+        guard let total = known.byteTotal else { return .atLeast(.max) }
+        return known.count == sizes.count && sizes.allSatisfy(\.isExact) ? .bytes(total) : .atLeast(total)
     }
 
     /// Reclaimable bytes for one owner, excluding cleaned items.
@@ -119,16 +127,19 @@ public struct Accounting: Sendable {
     /// Every kind has a total (zero if absent) unless the sum exceeds Int64.
     public var onDiskByKind: [OwnerKind: Int64] {
         OwnerKind.allCases.reduce(into: [:]) { totals, kind in
-            totals[kind] = snapshot.owners.lazy.filter { $0.kind == kind }.map(\.hostOnDisk).byteTotal
+            totals[kind] = snapshot.owners.lazy.filter { $0.kind == kind }.flatMap(\.hostParts).byteTotal
         }
     }
 
-    public var attributedOnDisk: Int64? { snapshot.owners.lazy.map(\.hostOnDisk).byteTotal }
+    public var attributedOnDisk: Int64? { snapshot.owners.lazy.flatMap(\.hostParts).byteTotal }
 
     private var lowerBoundKinds: Set<OwnerKind> {
         Set(snapshot.owners.compactMap { owner in
-            if case .atLeast = owner.onDiskMeasure { return owner.kind }
-            return nil
+            switch owner.onDiskMeasure {
+            case .atLeast: owner.kind
+            case .notMeasured where owner.isMissingParts: owner.kind
+            default: nil
+            }
         })
     }
 
@@ -137,13 +148,14 @@ public struct Accounting: Sendable {
         return (bytes == nil || !lowerBoundKinds.isEmpty ? "≥ " : "") + ByteFormat.string(bytes ?? .max)
     }
 
-    /// The "Not attributed yet" figure: space on the Data volume no owner accounts for, or,
-    /// when the Data volume wasn't measured, all used space no owner accounts for.
-    public var unattributedOnDisk: Int64 {
+    /// Unaccounted space on the Data volume, falling back to the whole disk.
+    /// Neither figure is available without valid disk capacity.
+    public var unattributedOnDisk: Int64? {
         snapshot.unattributed ?? remainingOnDisk
     }
 
-    private var remainingOnDisk: Int64 {
+    private var remainingOnDisk: Int64? {
+        guard snapshot.disk.isValid else { return nil }
         // A sum beyond Int64 exceeds every possible reading of used space.
         guard let accounted = attributedOnDisk else { return 0 }
         return max(0, snapshot.disk.used - accounted)
@@ -153,19 +165,19 @@ public struct Accounting: Sendable {
     /// Together they add up to the disk's capacity (unless owners overlap, which the
     /// accounting avoids).
     public var diskSegments: [DiskSegment] {
+        guard let remaining = remainingOnDisk else { return [] }
         let byKind = onDiskByKind, partial = lowerBoundKinds
         var segments = OwnerKind.allCases.map {
             DiskSegment(id: $0.rawValue, label: $0.label, kind: $0, bytes: byKind[$0] ?? .max,
                         isLowerBound: byKind[$0] == nil || partial.contains($0))
         }
-        let remaining = remainingOnDisk
-        let unattributed = snapshot.unattributed ?? remaining
-        segments.append(DiskSegment(id: "unattributed", label: "Not attributed yet", bytes: unattributed))
+        let unattributed = snapshot.unattributed
+        segments.append(DiskSegment(id: "unattributed", label: "Not attributed yet", bytes: unattributed ?? remaining))
         // Space used outside the Data volume that no owner accounts for: Recovery, other
         // volumes, the container's own reserve. (APFS charges a local snapshot to its volume,
         // so the Data volume's snapshots are in its used space.) Without the Data volume's
         // size, it's all unattributed.
-        if snapshot.disk.dataVolumeUsed != nil {
+        if let unattributed {
             segments.append(DiskSegment(id: "other", label: "Other volumes", bytes: max(0, remaining - unattributed)))
         }
         segments.append(DiskSegment(id: "free", label: "Free", bytes: snapshot.disk.free))

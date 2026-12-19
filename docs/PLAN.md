@@ -1,6 +1,6 @@
 # macstorage: plan
 
-**Status.** M0 is done. M1 (UI/UX design) settled over five review rounds. Versions 0.1.0 to 0.1.2 cover the first implementation of M2–M5. **R1 (cleanup receipts with free-space readings), R2 (caches that grew back) and R3 (reviewed diagnostics export) passed CI on Linux and macOS. R4 (direct Nix roots) is in progress. All four are unreleased.** Checks on a managed (MDM) Mac are still open. Personal project, shared publicly with no support commitment (see "Repository").
+**Status.** M0 is done. M1 (UI/UX design) settled over five review rounds. Versions 0.1.0 to 0.1.2 cover the first implementation of M2–M5. **R1 (cleanup receipts with free-space readings), R2 (caches that grew back), R3 (reviewed diagnostics export) and R4 (direct Nix roots) passed CI on Linux and macOS. R5 (Since the last scan) is in progress. All five are unreleased.** Checks on a managed (MDM) Mac are still open. Personal project, shared publicly with no support commitment (see "Repository").
 
 ## Goal
 
@@ -17,7 +17,7 @@ No LLM or network calls at runtime. All recommendations come from built-in rules
 | Sizes | Each tool's own accounting where it exists. Filesystem numbers made APFS-aware. Always show "on disk" next to "reclaimable". |
 | Recommendations | Rule-based, in four tiers (below). Every item shows the reason and the exact command or action. |
 | Cleanup | Built in (milestone 5). It always shows a preview that lists every item and command before anything runs. Files go to the Trash, tools clean up through their own commands. Nothing is off-limits beyond what the tiers say. |
-| History | Store every scan. Show what grew, how fast, and what keeps coming back. |
+| History | Keep a summary of each completed scan. Compare like measurements and show which caches grew back. |
 | Target | Developer Macs on a current macOS release, including MDM-managed ones. Not the App Store, not sandboxed. Minimum macOS 15. |
 | Distribution | GitHub Actions builds the app on a macOS runner and publishes it to GitHub Releases, where it's downloaded from. Signing: option A (self-signed) first, option B (Developer ID + notarization) only if A is blocked. |
 | Tools to support first | Docker Desktop, OrbStack, podman machine, colima, Nix, Xcode + simulators, Homebrew, Go, Node (npm/pnpm/yarn/bun/volta), Python (pip/uv), Rust (cargo/rustup), JVM (Gradle/Maven), CocoaPods. |
@@ -71,8 +71,9 @@ Each item carries two numbers: **on disk** and **reclaimable** (an estimate of w
 
 **Volume level**
 - Each volume is measured on its own. The macOS volumes (System, Preboot, VM, Update) and a separate `/nix` volume report their own used space, not the whole APFS container's. Scans saved by 0.1.0 read the container instead, so those sizes show as not measured.
-- Free space is the ordinary available capacity on `/`. Purgeable is "available for important use" minus that.
-- The disk bar shows space by owner kind, then "Not attributed yet" (Data volume used minus what owners account for), "Other volumes" and free space, so the gap is visible instead of hidden.
+- Free space is the ordinary available capacity on `/`. If the capacity reported for important use is higher, Overview shows the difference as purgeable space.
+- In R5 the disk total must be positive and measured free space must fall between zero and that total, inclusive. Older scans used zero for failed reads, so only a confirmed zero means the disk was full. Missing or inconsistent readings leave a gap in disk usage, with no disk bar or unattributed figure. **Scan coverage** explains new failures. Independent owner measurements still count.
+- The disk bar groups owners by kind and shows free space. **Not attributed yet** covers Data volume usage left after subtracting owners on that volume. **Other volumes** covers the rest of the unaccounted space. Data usage plus the separately measured macOS volumes must fit within total disk usage. If that check fails or the Data reading is missing or negative, **Not attributed yet** includes the remainder across all volumes.
 - Local snapshots as their own bucket (`tmutil listlocalsnapshots`, `diskutil apfs listSnapshots`) are **proposed, not built**. Space they hold doesn't appear in any folder, but it isn't yet known how much of it a non-admin app can see.
 
 **What each tool reports.** The table lists expected sources. M0 checked a subset on one unmanaged Mac.
@@ -94,7 +95,7 @@ Each item carries two numbers: **on disk** and **reclaimable** (an estimate of w
 
 **Local Nix store (R4).** The app puts `--store auto` before every `nix-store` operation to use the local store directly or through its daemon. If an installation rejects the selector, the app never retries without it. **Scan coverage** identifies the local check that failed.
 
-Each scan automatically lists dead paths and estimates their disk cost from NAR sizes. If a batch can't be sized, the sum is a lower bound. To estimate the rest of the store, the app needs all batches and the space used on a separate `/nix` volume.
+Each scan automatically lists dead paths and estimates their disk cost from NAR sizes. If a batch can't be sized, the sum is a lower bound. To estimate the rest of the store, the app needs all batches and the space used on a separate `/nix` volume. Removing old system generations still requires a separate manual command with admin rights.
 
 **Container engines that aren't running.** The app doesn't start them on its own. It shows the VM disk's allocated size with "start the engine to see inside" and a button to do it. Several engines installed side by side is itself a finding: each has its own VM disk, probably holding copies of the same images.
 
@@ -113,14 +114,23 @@ Every item shows the rule that matched, why, how it gets rebuilt if that's relev
 
 ## The interface
 
-- **Overview:** the disk figures dated to their scan, the disk bar (by owner kind, not attributed yet, free) with purgeable space, the largest owners ranked with their on-disk and reclaimable numbers, the reclaimable estimate per tier with each destination kept apart, and a days-until-full forecast once there are four weeks of scans. "Since the last scan" is planned (R5).
+- **Overview** shows disk figures as of the scan, the forecast when available and the biggest owners. Safe and Probably safe estimates keep cleanup destinations separate. **Review** shows how much data on this Mac needs a decision. It excludes VMs and their disk files. The ≥ sign marks a lower bound. "Unknown", "Not measured", "None listed" and a measured zero are distinct.
 - **By owner** (main view): a treemap of owners, then items, next to a sortable drill-down list (Table/OutlineGroup). Selecting something shows a detail pane with the sizes, confidence, explanation, recommendation, command, and a "Reveal in Finder" button.
 - **By folder:** the same treemap and list over the real folder layout, for anything the owner view doesn't explain.
-- **History:** a chart of space used per scan, for the whole disk or one owner, broken where an owner wasn't measured. A per-owner comparison between two picked scans, the forecast, and every cleanup with its receipt.
+- **History** shows [scan comparisons and charts](#history-and-insights), the forecast, cache changes and cleanup receipts.
 - **Cleanup:** the selection, then the preview, then the run log (see below).
 - **Scan coverage:** what was scanned, what couldn't be read (permissions, engine not running), and how long each part took.
 
 The squarified treemap uses SwiftUI buttons for owners and their items. Nix roots appear only in the item details.
+
+**Since the last scan (R5).** After the first save, Overview says "The next scan will show what changed." After that, the card above **Biggest owners** compares the latest two saved scans. It stays visible during a rescan only while the matching saved scan is on screen. Partial, refreshed or unsaved results have no card. **Compare scans** opens History with those dates selected.
+
+The card leads with the change in disk usage or "Disk usage couldn’t be compared." It shows up to six findings, with both cutoffs applied before rounding.
+
+1. Increases and decreases of **at least 100 MB** (100,000,000 bytes), largest absolute change first.
+2. Entries listed in only one scan with an exact size of **1 GB or more** (1,000,000,000 bytes), largest first. Overview gives the date and size and says which scan didn't list the entry.
+
+An owner can share a row with its largest qualifying item change. If the owner doesn't qualify, individual items still can. Stable IDs break ties. Overview counts extra findings separately from owners it couldn't compare. "No measured changes of 100 MB or more" can appear even when some readings are missing.
 
 **Inspect Nix roots (R4).** Choose **By owner → Nix store → Current system and what it uses → Show Nix roots**. A root tells Nix to keep a store path and its dependencies. Each request makes one read-only check with a 30-second timeout. Like the dead-path listing, it runs no garbage collection. The check has its own timestamp and leaves scan sizes and cleanup selections unchanged.
 
@@ -159,12 +169,21 @@ The app never runs as root. It runs commands with fixed argument lists and no sh
 
 ## History and insights
 
-Scans run only when asked (Scan this Mac, Scan again). At launch the app opens the last saved scan. The last complete scan is kept in full in `latest-scan.json`. Every complete scan adds a summary to `history.json`: disk used and free, each owner's total, and owners explicitly marked unmeasured, which appear as gaps in charts. An absent owner still counts as zero in this version. A stopped scan isn't saved. Background scans come later.
+Scans run on request. At launch the app opens the last complete scan from `latest-scan.json`. Each completed scan adds a summary to `history.json`. Stopped scans aren't saved.
 
-Built so far:
-- **What changed per owner** between any two saved scans, with a note when a recorded event in that interval explains it.
-- **Charts** of space used per scan, for the whole disk or one owner.
-- **Days until full**, from the trend over the last five scans, once they span four weeks and usage is growing.
+**Compare scans (R5).** Pick two scans with unique times. History orders them from earlier to later and updates the disk change, owner table, **Items that changed most** and interval notes. The tables include smaller changes and show what each scan recorded even when the readings can't be compared.
+
+- **Measured changes** require exact readings of the same quantity. A recorded zero counts. Owner totals must cover the same complete set of items. In the demo, only the later scan lists the pnpm store. History reports "Different items measured" for Node.js but can still show that its npm cache grew by 600 MB. This compares a category under one owner. The separate cache check below also verifies the folder.
+- **"Not listed in this scan"** means the scan has no entry. A provider may have been skipped or the scanner may have filtered out an owner whose items all measured zero. A listing on just one date proves neither creation nor deletion. **"Not measured exactly"** covers unreliable readings, including bounds and ambiguous identities.
+- **Estimates and VM sizes.** Nix archive sizes and Homebrew dry runs can't establish exact changes on disk. Measurements inside a VM never stand in for its disk file on the Mac. Scans don't reliably identify and fully measure the same VM disk file twice, so History omits those comparisons.
+
+**What gets saved.** Alongside disk and owner figures, R5 records scan duration, whether the disk reading was valid and a compact list of eligible items. Each record keeps a fixed ID under its owner, the item kind, measurement scope and exact bytes when available. The scope distinguishes a folder walk, a sum of individual entry sizes and a specific macOS volume. These records contain no paths, file lists, cleanup targets, environment values or user-specific names. An empty list means no eligible categories. Older summaries have no such list.
+
+**Older scans** can still supply valid disk readings. History labels usable old owner figures "Earlier total · precision unknown" and excludes them from changes and chart lines. It leaves out the incorrect macOS and Nix volume totals from 0.1.0. Missing item details can't establish that a category was absent. You may need two new scans.
+
+**Charts and forecast.** The main chart covers all saved scans for the disk or one owner. Both chart sizes break at missing or unreliable readings and tied scan times. Owner lines also break when the set of items changes. **Days until full** uses up to five consecutive valid disk readings ending at the latest saved scan, regardless of the dates picked. They must span at least four weeks, usage must have risen and some space must still be free.
+
+**During this interval** shows dated observations. A saved cleanup run must start after the earlier scan ends and finish before the later scan starts. For a category listed in either scan, the run must confirm that the command to clear its folder ran or that items moved to the Trash. Uncertain or tied times, skipped or failed steps and unsaved work don't qualify. Partial work appears as "Partly cleaned". Later deletion from the Trash leaves the run date unchanged. History filters out duplicate scan notes. The timing alone can't explain a change or show how much space stayed free.
 
 **Caches that grew back (R2).** History checks the Go build cache, Go module cache, npm cache (only the `_cacache` subfolder), uv cache and pip cache separately. An owner's total can't tell which cache grew. Go's build cache could grow by exactly as much as its module cache shrank.
 
@@ -180,12 +199,6 @@ In each interval the folder must grow by **at least 1 GB** (1,000,000,000 bytes)
 A single interval stays in History under **Cache changes**. History also says when a newer scan is needed, the scan couldn't measure the cache or the folder changed. Missing or conflicting readings rule out advice. A missing size never counts as zero. Older records without folder sizes can't fill gaps, and a skipped, partial or failed attempt breaks the sequence.
 
 When both intervals qualify, By owner and Cleanup suggest keeping the cache to avoid recompiling code or downloading packages again. The suggestion leaves tiers and checkboxes alone. Only you decide whether to untick the cache.
-
-Insights still to try (keep the ones that prove useful):
-- **What changed per item:** new, grown, shrunk and removed items (planned, R5).
-- **Growth rate per owner** ("untagged container images: +18 GB/week"), with recurring offenders pointed out.
-- **Build-up patterns:** for example "12 new dated worktrees of one repo this month", or "test-image builds leave about N untagged images a day", which suggests a regular prune or a change to how builds are run.
-- **Did cleanup help:** each cleanup's measured reductions against how fast that space was used again. Long-term savings and attribution stay open.
 
 ## Milestones
 
@@ -230,7 +243,7 @@ Result: an updated plan with the paths, commands and distribution option confirm
 - One provider per tool from the table, matching rules, tiers, detail pane with commands to copy. Fixture-based tests for every parser and rule.
 
 **M4: History**
-- JSON store, per-owner comparison between scans, growth charts and the days-until-full forecast. The other insights above remain to try.
+- JSON store, per-owner comparison between scans, growth charts and the days-until-full forecast. R2 adds cache history and R5 extends comparisons to item categories.
 
 **M5: Cleanup**
 - Selection, preview, confirm, run, verify and log, as described above, starting with the Safe tier and adding the others once that flow has proven itself.
@@ -243,7 +256,9 @@ Result: an updated plan with the paths, commands and distribution option confirm
 
 **R3. Export diagnostics (proposed 0.4.0).** App build 64 (CI run `50412703475` at `732a516`) passed all 134 Linux and 277 macOS tests, including checks for redactions, omissions and size limits in the [diagnostics report](#development-without-a-mac-at-hand). Reviewers verified all 148 original demo PNGs and the ZIP checksum. Both signatures in the universal app (arm64 and x86_64) matched the project's self-signed certificate. Gatekeeper rejected the unnotarized build as expected. The release job was skipped.
 
-**R4. What keeps this Nix path live? (proposed 0.5.0, in progress).** The inspector shows direct references on request. Scans, lookups and approved deletions use the same local store selector. Old system generations still have a separate manual command that requires admin rights.
+**R4. What keeps this Nix path live? (proposed 0.5.0).** App build 66 (CI run `50429067951` at `be892c1`) passed all 156 Linux and 312 macOS tests. Reviewers inspected all 180 original demo PNGs across 45 states and verified the ZIP checksum. Both signatures in the universal app (arm64 and x86_64) matched the project's self-signed certificate. Gatekeeper rejected the unnotarized build as expected. The release job was skipped.
+
+**R5. Since the last scan (proposed 0.6.0, in progress).** All 213 Core tests passed locally on Linux with Swift 6.4. In one run, a synthetic history of 500 scans with 120 item records each used 4,905,021 bytes and took 156 ms to encode and save, 197 ms to read and decode. Hosted CI, macOS tests, review of both demo tours and verification of the signed app and ZIP are pending.
 
 **Evidence sources.** The M0 report records observations on one unmanaged Mac. Demo screenshots show the interface with sample data. Installation, permissions and cleanup with real tools need separate checks.
 
@@ -251,18 +266,20 @@ Result: an updated plan with the paths, commands and distribution option confirm
 - Opening a browser download through Finder and "Open Anyway". M0 checked only that a `curl` download opens and that a browser download is refused.
 - Installing and opening on a managed Mac, including whether its policy allows "Open Anyway".
 - Whether Full Disk Access survives an update signed with the same certificate.
+- Running the Intel build on an Intel Mac.
 - Free-space readings: how much APFS accounting delays, VM trimming and other writers move them, and when Finder finishes a Trash deletion.
 - Real cleanup effects for each tool, and how each engine's VM disk file responds to pruning.
 - How cache readings change when a tool moves, recreates or only partly clears a folder, a build runs during cleanup or APFS clones share space. Growth can reflect useful work. Folder sizes alone can't tell which files came back.
 - Diagnostics with different tool versions and large scans under memory pressure. Copying and saving a real report, the native save dialog and managed Mac restrictions still need testing, as do keyboard navigation, focus, VoiceOver and responsiveness.
 - Local store selection and live Nix operations across single-user and daemon installations, older versions and Determinate Nix. Check profile layouts, output quoting, permissions, hidden roots and lookup times.
+- How changing files and skipped providers affect comparisons during long scans. Check failed capacity reads and the Data volume fallback on real APFS layouts. Measure history growth, launch time and save time as each save rewrites the JSON file.
 
 **Later**
-- R5 proposes "Since the last scan" and changes to how History handles missing owners.
+- Explore growth rates per owner and recurring patterns such as accumulating worktrees or untagged images. Long-term savings and attribution remain open.
 - Keep unfamiliar diagnostic output out of reports until we can describe which fields are safe to include.
 - Background scans (login item or LaunchAgent), low-space notifications, menu-bar extra showing free space and the biggest recent growth.
 - Local snapshot inventory (proposed above), once non-admin coverage is known.
-- Deferred: VM disk file readings per engine, exclusive Nix closure sizes and container image graphs. Not planned: attributing a free-space change to individual steps or bytes.
+- Defer per-engine VM disk file comparisons, exclusive Nix closure sizes and container image graphs. There are no plans to assign a free-space change to individual cleanup steps or bytes.
 
 ## Development without a Mac at hand
 

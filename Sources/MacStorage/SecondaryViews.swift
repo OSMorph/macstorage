@@ -161,7 +161,10 @@ struct FolderDetail: View {
                             }
                         }
                     }
-                    if f.owners.isEmpty { Callout("No owner claims this \(model.isFolder(f) ? "folder" : "file"). It counts as personal files or “Not attributed yet”.") }
+                    if f.owners.isEmpty {
+                        let detail = snapshot.disk.isValid ? " It counts as personal files or “Not attributed yet”." : ""
+                        Callout("No owner claims this \(model.isFolder(f) ? "folder" : "file")." + detail)
+                    }
                     HStack {
                         Button("Reveal in Finder") { revealInFinder("\(model.folderPath)/\(f.name)") }
                         if model.canOpen(f) { Button("Open") { model.openFolder(model.folderPath + "/" + f.name) } }
@@ -174,7 +177,8 @@ struct FolderDetail: View {
                     Callout("The scan couldn't read this folder. Open it to measure it now.")
                     Button("Open") { model.openFolder(model.folderPath + "/" + f.name) }
                 } else {
-                    Callout("macOS doesn't let the app read this folder without Full Disk Access, so its size is part of “Not attributed yet”.")
+                    let detail = snapshot.disk.isValid ? ", so its size is part of “Not attributed yet”." : "."
+                    Callout("macOS doesn't let the app read this folder without Full Disk Access" + detail)
                     Button("Open Privacy & Security…", action: FullDiskAccess.openSettings)
                 }
             } else {
@@ -189,8 +193,6 @@ struct FolderDetail: View {
 
 struct HistoryView: View {
     @Bindable var model: AppModel
-    @State private var from = 0
-    @State private var to = 0
     @State private var ownerSeries: String?
 
     var body: some View {
@@ -202,9 +204,8 @@ struct HistoryView: View {
                         comparison(h)
                     } else {
                         VStack(spacing: 6) {
-                            Text("Growth history starts with your next scan").font(.headline)
-                            Text("This is the first scan, so there's nothing to compare yet. Scan again after a few days of work to see what grew. A forecast appears once there are at least four weeks of scans.")
-                                .multilineTextAlignment(.center).foregroundStyle(.secondary)
+                            Text(h.scans.isEmpty ? "No saved scans yet" : ScanDigest.firstScanText).font(.headline)
+                            Text("A forecast needs at least four weeks of disk readings.").foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity).padding(28)
                         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4])).foregroundStyle(.quaternary))
@@ -212,78 +213,194 @@ struct HistoryView: View {
                     CleanupsLog(model: model, scroll: proxy)
                 }
                 .padding(20)
+                .id("history-top")
             }
         }
-        .onAppear { to = max(0, h.scans.count - 1); from = max(0, h.scans.count - 5) }
     }
 
     @ViewBuilder
     private func comparison(_ h: History) -> some View {
-        let scans = h.scans
-        let delta = scans[max(from, to)].used - scans[min(from, to)].used
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(from == to ? "—" : (delta >= 0 ? "+" : "") + formatBytes(delta)).font(.system(size: 34, weight: .semibold)).monospacedDigit()
-            Text(from == to ? "pick two different scans to compare" : "used on the whole disk between \(label(scans[min(from, to)])) and \(label(scans[max(from, to)]))").foregroundStyle(.secondary)
+        let pickers = Group {
+            scanPicker("Compare", selection: $model.scanFrom, scans: h.scans)
+                .accessibilityLabel("First scan to compare")
+            scanPicker("with", selection: $model.scanTo, scans: h.scans)
+                .accessibilityLabel("Second scan to compare")
         }
-        if let f = h.forecast() {
-            Text("Forecast, based on the scans from \(f.basedOn.lowerBound.formatted(date: .abbreviated, time: .omitted)) to \(f.basedOn.upperBound.formatted(date: .abbreviated, time: .omitted)): \(forecastText(f).lowercased()).")
+        ViewThatFits(in: .horizontal) {
+            HStack { pickers }.fixedSize()
+            VStack(alignment: .leading) { pickers }
+        }
+        if let pair = model.historyComparison {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(pair.diskText).font(.title.weight(.semibold)).monospacedDigit()
+                    .accessibilityAddTraits(.isHeader)
+                Text("\(pair.earlierLabel) → \(pair.laterLabel)").foregroundStyle(.secondary)
+                if let legacy = pair.legacyText { Text(legacy) }
+                let details = [pair.digest.emptyText, pair.digest.gapText].compactMap { $0 }.joined(separator: " · ")
+                if !details.isEmpty {
+                    let summary = Text(details).foregroundStyle(.secondary)
+                    if pair.diskDelta == nil, pair.digest.emptyText != nil {
+                        summary.snapshotMarker("scan-incomparable")
+                    } else { summary }
+                }
+            }
+            .snapshotMarker("scan-history", evidence: .comparison(pair.earlier.date, pair.later.date))
+        } else {
+            Text(model.scanFrom == model.scanTo ? "Choose two different scans."
+                 : "More than one scan was saved at the same time. Choose two scans with unique times.")
+                .font(.headline)
+        }
+        if let f = model.scanForecast {
+            Text("Disk forecast · \(forecastText(f)), based on \(f.basedOn.lowerBound.formatted(date: .abbreviated, time: .omitted)) to \(f.basedOn.upperBound.formatted(date: .abbreviated, time: .omitted)).")
                 .foregroundStyle(.secondary)
         }
-        let owners = Array(Set(scans.flatMap(\.owners.keys))).sorted()
+        let names = h.scans.reduce(into: [String: String]()) { $0.merge($1.names) { _, latest in latest } }
+        let missingOwner = ownerSeries.map { names[$0] == nil } ?? false
+        let series = missingOwner ? Binding<String?>.constant(nil) : $ownerSeries
         HStack {
-            Text("Space used by").font(.headline)
-            Picker("Series", selection: $ownerSeries) {
+            Picker("Space used by", selection: series) {
                 Text("the whole disk").tag(String?.none)
-                ForEach(owners, id: \.self) { id in Text(scans.last?.names[id] ?? id).tag(String?.some(id)) }
-            }.labelsHidden().fixedSize()
-        }
-        // A scan where the owner couldn't be measured breaks its line: each measured run of
-        // scans is its own segment, and a lone measured scan is a point.
-        let points = segmented(scans.map(point))
-        Chart(points, id: \.index) { p in
-            LineMark(x: .value("Scan", scans[p.index].date), y: .value("GB", Double(p.value) / 1e9), series: .value("Segment", p.segment))
-                .interpolationMethod(.monotone)
-            if p.isAlone || p.index == from || p.index == to {
-                PointMark(x: .value("Scan", scans[p.index].date), y: .value("GB", Double(p.value) / 1e9))
+                ForEach(names.keys.sorted(), id: \.self) { id in Text(names[id] ?? "Unknown owner").tag(String?.some(id)) }
             }
+            .frame(maxWidth: 300)
+            .onChange(of: missingOwner, initial: true) {
+                if missingOwner { ownerSeries = nil }
+            }
+            .onAppear {
+                // Seed the same picker the user operates for the screenshot tour.
+                if SnapshotTour.isActive, let id = model.selectedOwnerID, names[id] != nil { ownerSeries = id }
+            }
+            Spacer()
+            Text("All saved scans · Lines break at gaps or changes in what was measured.")
+                .font(.caption).foregroundStyle(.secondary)
         }
-        .chartYAxisLabel("GB used per scan")
-        .frame(height: 220)
-        HStack {
-            Text("Compare").font(.headline)
-            Picker("From", selection: $from) { ForEach(scans.indices, id: \.self) { Text(label(scans[$0])).tag($0) } }.fixedSize()
-            Text("with")
-            Picker("To", selection: $to) { ForEach(scans.indices, id: \.self) { Text(label(scans[$0])).tag($0) } }.fixedSize()
-        }
-        let changes = h.changes(from: from, to: to)
-        if from != to && changes.isEmpty {
-            Text("No size changes to show for owners measured in both scans.")
-        } else {
-            Table(changes, columns: {
-                TableColumn("Owner") { (c: OwnerChange) in Text(c.name) }
-                TableColumn("Change") { (c: OwnerChange) in
-                    Label(c.delta > 0 ? "grew \(formatBytes(c.delta))" : "shrank \(formatBytes(-c.delta))", systemImage: c.delta > 0 ? "arrow.up" : "arrow.down")
-                        .foregroundStyle(c.delta > 0 ? Color.errorText : Color.successText).monospacedDigit()
-                }.width(150)
-                TableColumn("Last scans") { (c: OwnerChange) in
-                    Chart(segmented(c.series), id: \.index) { p in
-                        LineMark(x: .value("i", p.index), y: .value("b", Double(p.value)), series: .value("Segment", p.segment))
-                        if p.isAlone { PointMark(x: .value("i", p.index), y: .value("b", Double(p.value))).symbolSize(8) }
-                    }
-                        .chartXAxis(.hidden).chartYAxis(.hidden).frame(width: 90, height: 20).accessibilityHidden(true)
-                }.width(100)
-                TableColumn("Why") { (c: OwnerChange) in Text(c.notes.joined(separator: "; ")).foregroundStyle(.secondary) }
-            })
-            .frame(height: CGFloat(max(changes.count, 1)) * 30 + 40)
+        chart(h, ownerID: series.wrappedValue)
+        if let pair = model.historyComparison {
+            evidence(pair)
         }
     }
 
-    private func label(_ s: ScanSummary) -> String { s.date.formatted(date: .abbreviated, time: .omitted) }
+    private func scanPicker(_ title: String, selection: Binding<Int>, scans: [ScanSummary]) -> some View {
+        // The UTC offset distinguishes repeated local hours. The number distinguishes even tied saves.
+        let style = Date.FormatStyle(date: .abbreviated, time: .standard).timeZone(.localizedGMT(.short))
+        return Picker(title, selection: selection) {
+            ForEach(scans.indices, id: \.self) { i in
+                Text("\(i + 1) · \(scans[i].date.formatted(style))").tag(i)
+            }
+        }
+    }
 
-    /// The charted value of a scan: the whole disk, or the chosen owner (nil if unmeasured).
-    private func point(_ s: ScanSummary) -> Int64? {
-        guard let id = ownerSeries else { return s.used }
-        return s.size(id)
+    @ViewBuilder
+    private func chart(_ h: History, ownerID: String?, miniature: Bool = false) -> some View {
+        let points = h.series(ownerID: ownerID)
+        if let first = h.scans.first, let last = h.scans.last, first.date < last.date, !points.isEmpty {
+            let from = model.scanFrom, to = model.scanTo
+            let plot = Chart(points, id: \.index) { p in
+                let date = h.scans[p.index].date
+                let gb = Double(p.value) / 1e9
+                if !p.isAlone {
+                    LineMark(x: .value("Scan", date), y: .value("GB", gb), series: .value("Segment", p.segment))
+                }
+                if p.isAlone || (!miniature && (p.index == from || p.index == to)) {
+                    PointMark(x: .value("Scan", date), y: .value("GB", gb)).symbolSize(miniature ? 12 : 40)
+                }
+            }
+            .chartXScale(domain: first.date...last.date)
+            if miniature {
+                plot.chartXAxis(.hidden).chartYAxis(.hidden)
+            } else {
+                let main = plot.chartYAxisLabel("GB used").frame(height: 180)
+                if ownerID == "go", points.first?.segment != points.last?.segment {
+                    main.snapshotMarker("scan-owner-gap")
+                } else { main }
+            }
+        } else {
+            Text(miniature ? "—" : "No exact readings with unique scan times to plot.").foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func evidence(_ pair: ScanComparison) -> some View {
+        let owners = Dictionary(uniqueKeysWithValues: pair.owners.map { ($0.id, $0.name) })
+        if !pair.owners.isEmpty {
+            changes(pair, owners: owners, items: false)
+        }
+        if !pair.notes.isEmpty {
+            let lines = noteLines(pair, owners: owners)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("During this interval").font(.headline).accessibilityAddTraits(.isHeader)
+                ForEach(pair.notes.indices, id: \.self) { i in
+                    let line = Text(lines[i]).fixedSize(horizontal: false, vertical: true)
+                    if pair.notes[i].itemID == "go/goBuildCache" { line.snapshotMarker("scan-event") } else { line }
+                }
+            }
+            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+        }
+        if !pair.itemChanges.isEmpty {
+            Text("Items that changed most").font(.headline).accessibilityAddTraits(.isHeader)
+            changes(pair, owners: owners, items: true)
+        }
+    }
+
+    private func noteLines(_ pair: ScanComparison, owners: [String: String]) -> [String] {
+        let sameYear = Calendar.current.isDate(pair.earlier.date, equalTo: pair.later.date, toGranularity: .year)
+        var lines = pair.notes.map { note in
+            let owner = owners[note.ownerID] ?? "Unknown owner"
+            let line = "\(owner) · \(note.text)"
+            // Only cleanup notes already include their day and month.
+            if note.itemID == nil { return "\(note.date.formatted(date: .abbreviated, time: .standard)) · \(line)" }
+            return sameYear ? line : "\(line) \(note.date.formatted(.dateTime.year()))"
+        }
+        let groups = Dictionary(grouping: lines.indices) { lines[$0] }
+        for indices in groups.values where indices.count > 1 {
+            var time = Date.FormatStyle(date: .omitted, time: .standard)
+            let offsets = Set(indices.map { TimeZone.current.secondsFromGMT(for: pair.notes[$0].date) })
+            if offsets.count > 1 { time = time.timeZone(.localizedGMT(.short)) }
+            for i in indices { lines[i] += " · \(pair.notes[i].date.formatted(time))" }
+        }
+        return lines
+    }
+
+    // Wrapping columns keep the dates and precision qualifications visible at the minimum window size.
+    private func changes(_ pair: ScanComparison, owners: [String: String], items: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                cell(items ? "Item category" : "Owner")
+                cell(pair.earlierLabel)
+                cell(pair.laterLabel)
+                cell("Change")
+                if !items { Text("All scans").frame(width: 90) }
+            }
+            .font(.caption.weight(.semibold))
+            Divider()
+            ForEach(items ? pair.itemChanges : pair.owners) { row in
+                let owner = owners[row.ownerID] ?? "Unknown owner"
+                let name = items && owner != row.name ? "\(owner) · \(row.name)" : row.name
+                let change = if case .exact = row.before, case .exact = row.after { row.changeText } else { "" }
+                let line = HStack(spacing: 12) {
+                    cell(name).fontWeight(.medium)
+                    cell(row.before.text)
+                    cell(row.after.text)
+                    cell(change.isEmpty ? "—" : change)
+                    if !items {
+                        chart(model.history, ownerID: row.id, miniature: true)
+                            .frame(width: 90, height: 20).accessibilityHidden(true)
+                    }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(name). \(pair.earlierLabel), \(row.before.text). \(pair.laterLabel), \(row.after.text). \(change)")
+                if row.id == "node/npmCache", let delta = row.delta, delta != 0 {
+                    line.snapshotMarker("scan-items")
+                } else { line }
+            }
+        }
+        .monospacedDigit()
+    }
+
+    private func cell(_ text: String) -> some View {
+        Text(text).frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -293,8 +410,9 @@ struct CleanupsLog: View {
     let scroll: ScrollViewProxy
     @State private var expandedCaches: Set<String> = []
     @State private var open: Set<UUID> = []
-    /// A receipt opened from elsewhere, scrolled to again once its text is shown.
-    @State private var revealing: UUID?
+    /// Only the latest request may scroll after layout or receipt loading.
+    private enum Reveal: Equatable { case cache(String), receipt(UUID) }
+    @State private var revealing: Reveal?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -328,10 +446,13 @@ struct CleanupsLog: View {
                 Text("Cleanups").font(.headline)
                 ForEach(model.history.runs) { run in
                     VStack(alignment: .leading, spacing: 6) {
-                        row(run)
+                        let summary = row(run)
+                        if run.id == model.history.runs.first?.id {
+                            summary.snapshotMarker("scan-latest-run", evidence: .run(run.id))
+                        } else { summary }
                         if open.contains(run.id) {
                             ReceiptView(model: model, run: run) {
-                                guard revealing == run.id else { return }
+                                guard revealing == .receipt(run.id) else { return }
                                 revealing = nil
                                 scroll.scrollTo(run.id, anchor: .top)
                             }
@@ -343,13 +464,23 @@ struct CleanupsLog: View {
             }
         }
         // A link can arrive while History is already showing, even for an open row.
+        .onChange(of: model.openComparison, initial: true) {
+            guard model.openComparison else { return }
+            model.openComparison = false
+            revealing = nil
+            scroll.scrollTo("history-top", anchor: .top)
+        }
         .onChange(of: model.openCacheID, initial: true) {
             guard let id = model.openCacheID else { return }
             model.openCacheID = nil
             guard model.cacheChanges.contains(where: { $0.id == id }) else { return }
-            revealing = nil
+            revealing = .cache(id)
             expandedCaches.insert(id)
-            Task { @MainActor in scroll.scrollTo(id, anchor: .center) }
+            Task { @MainActor in
+                guard revealing == .cache(id) else { return }
+                revealing = nil
+                scroll.scrollTo(id, anchor: .center)
+            }
         }
         .onChange(of: model.openRunID, initial: true) { reveal() }
     }
@@ -382,9 +513,12 @@ struct CleanupsLog: View {
         model.openRunID = nil
         guard model.history.runs.contains(where: { $0.id == id }) else { return }
         open.insert(id)
-        revealing = id
+        revealing = .receipt(id)
         // Once the row is laid out; again when its receipt has rendered (above).
-        Task { @MainActor in scroll.scrollTo(id, anchor: .top) }
+        Task { @MainActor in
+            guard revealing == .receipt(id) else { return }
+            scroll.scrollTo(id, anchor: .top)
+        }
     }
 
     private func toggle(_ id: UUID) { if open.contains(id) { open.remove(id) } else { open.insert(id) } }

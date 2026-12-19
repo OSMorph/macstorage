@@ -196,7 +196,9 @@ final class AccountingTests: XCTestCase {
     func testDuplicateOwnerIDsDontCrashHistory() {
         var s = snapshot
         s.owners.append(s.owners[0])
-        XCTAssertEqual(ScanSummary(s).owners[s.owners[0].id], s.owners[0].onDisk * 2)
+        let summary = ScanSummary(s)
+        XCTAssertTrue(summary.ownerIDs.contains(s.owners[0].id))
+        XCTAssertNil(summary.size(s.owners[0].id))
     }
 
     func testDiskSegmentsAddUpToTheDisk() {
@@ -268,7 +270,7 @@ final class AccountingTests: XCTestCase {
         XCTAssertEqual(s.owners[i].onDiskMeasure, .atLeast(Demo.gb(50.5)))
         XCTAssertNil(ScanSummary(s).size("macos"), "an incomplete total isn't compared in History")
         XCTAssertFalse(s.owner("nix")!.isMissingParts, "Nix's old generations are counted in its live store")
-        XCTAssertNotNil(ScanSummary(s).size("nix"))
+        XCTAssertNil(ScanSummary(s).size("nix"), "a NAR estimate and the derived remainder do not prove an exact allocation")
     }
 
     func testAnOwnerWithNothingMeasuredShowsNotMeasured() {
@@ -564,25 +566,23 @@ final class HistoryTests: XCTestCase {
     let history = Demo.history()
 
     func testNotesOnlyAppearForTheirInterval() {
-        let recent = history.changes(from: 7, to: 8).first { $0.ownerID == "docker" }
-        XCTAssertEqual(recent?.notes, ["New builds of 4 projects"])
-        let early = history.changes(from: 0, to: 3).first { $0.ownerID == "docker" }
+        var history = History(scans: Demo.cacheExample(.growth).history.scans)
+        history.scans[2].events = [ScanEvent(ownerID: "go", text: "Build cache checked")]
+        let recent = history.changes(from: 1, to: 2).first { $0.ownerID == "go" }
+        XCTAssertEqual(recent?.notes, ["Build cache checked"])
+        let early = history.changes(from: 0, to: 1).first { $0.ownerID == "go" }
         XCTAssertEqual(early?.notes, [])
     }
 
     func testAnUnmeasuredOwnerIsAGapNotAZero() {
-        let day: TimeInterval = 86_400
-        func scan(_ i: Double, _ docker: Int64?) -> ScanSummary {
-            var s = ScanSummary(date: Date(timeIntervalSince1970: i * day), used: 100, free: 900,
-                                owners: docker.map { ["docker": $0] } ?? [:], names: ["docker": "Docker"])
-            if docker == nil { s.unmeasured = ["docker"] }
-            return s
-        }
-        let h = History(scans: [scan(0, 50), scan(1, nil), scan(2, 50)])
-        XCTAssertTrue(h.changes(from: 0, to: 1).isEmpty, "no 'shrank 50 GB' when it just wasn't measured")
+        var scans = Demo.cacheExample(.growth).history.scans
+        var incomplete = Demo.cacheExample(.unmeasured).snapshot
+        incomplete.date = scans[1].date
+        scans[1] = ScanSummary(incomplete)
+        let h = History(scans: scans)
+        XCTAssertTrue(h.changes(from: 0, to: 1).isEmpty)
         XCTAssertTrue(h.changes(from: 1, to: 2).isEmpty)
-        XCTAssertTrue(h.changes(from: 0, to: 2).isEmpty, "no change across the gap")
-        XCTAssertEqual(h.scans[1].size("docker"), nil)
+        XCTAssertEqual(h.changes(from: 0, to: 2).first?.series, [4_600_000_000, nil, 4_000_000_000])
     }
 
     func testVolumeSizesRecordedBy010AreGaps() {
@@ -593,10 +593,12 @@ final class HistoryTests: XCTestCase {
         let new = ScanSummary(date: Date(timeIntervalSince1970: day), used: 665, free: 330, owners: ["macos": 30, "nix": 90, "go": 12], names: [:])
         XCTAssertNil(old.size("macos"))
         XCTAssertNil(old.size("nix"))
-        XCTAssertEqual(old.size("go"), 10)
-        XCTAssertEqual(new.size("macos"), 30)
+        XCTAssertNil(old.legacySize("macos"))
+        XCTAssertNil(old.legacySize("nix"))
+        XCTAssertEqual(old.legacySize("go"), 10)
+        XCTAssertEqual(new.legacySize("macos"), 30)
         let changes = History(scans: [old, new]).changes(from: 0, to: 1)
-        XCTAssertEqual(changes.map(\.ownerID), ["go"], "no 'macOS shrank 2.6 TB'")
+        XCTAssertTrue(changes.isEmpty, "earlier totals have unknown precision")
     }
 
     func testA010SummaryDecodesWithoutAFormat() throws {
@@ -604,7 +606,8 @@ final class HistoryTests: XCTestCase {
         let old = try JSONDecoder().decode(ScanSummary.self, from: Data(json.utf8))
         XCTAssertNil(old.format)
         XCTAssertNil(old.size("macos"))
-        XCTAssertEqual(old.size("go"), 10)
+        XCTAssertNil(old.size("go"))
+        XCTAssertEqual(old.legacySize("go"), 10)
         let new = try JSONDecoder().decode(ScanSummary.self, from: JSONEncoder().encode(ScanSummary(Demo.snapshot())))
         XCTAssertEqual(new.format, Snapshot.currentFormat)
     }

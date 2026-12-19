@@ -2,6 +2,14 @@ import AppKit
 import Foundation
 import StorageCore
 
+protocol VolumeCapacityValues {
+    var volumeTotalCapacity: Int? { get }
+    var volumeAvailableCapacity: Int? { get }
+    var volumeAvailableCapacityForImportantUsage: Int64? { get }
+}
+
+extension URLResourceValues: VolumeCapacityValues {}
+
 /// macOS itself: the system, Preboot, Recovery and VM volumes, the Command Line Tools,
 /// and the disk's capacity.
 public struct SystemProvider: Provider {
@@ -11,15 +19,26 @@ public struct SystemProvider: Provider {
 
     public static func diskUsage() -> DiskUsage {
         let keys: Set<URLResourceKey> = [.volumeTotalCapacityKey, .volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey]
-        let v = try? URL(fileURLWithPath: "/").resourceValues(forKeys: keys)
-        let total = Int64(v?.volumeTotalCapacity ?? 0), free = Int64(v?.volumeAvailableCapacity ?? 0)
-        let important = v?.volumeAvailableCapacityForImportantUsage ?? free
-        return DiskUsage(total: total, free: free, purgeable: max(0, important - free),
-                         dataVolumeUsed: total > 0 ? volumeUsed(dataVolume).map { min($0, total - free) } : nil)
+        let values = try? URL(fileURLWithPath: "/").resourceValues(forKeys: keys)
+        return diskUsage(values) { volumeUsed(dataVolume) }
+    }
+
+    static func diskUsage(_ values: (any VolumeCapacityValues)?, readData: () -> Int64?) -> DiskUsage {
+        var disk = DiskUsage(total: values?.volumeTotalCapacity.map(Int64.init),
+                             free: values?.volumeAvailableCapacity.map(Int64.init), purgeable: 0, dataVolumeUsed: nil)
+        let data = disk.total > 0 ? readData() : nil
+        guard disk.isValid else { return disk }
+        if let important = values?.volumeAvailableCapacityForImportantUsage, important > disk.free, important <= disk.total {
+            disk.purgeable = important - disk.free
+        }
+        if let data, (0...disk.used).contains(data) {
+            disk.dataVolumeUsed = data
+        }
+        return disk
     }
 
     /// Free space on `/` as macOS ordinarily reports it (no purgeable space), read afresh.
-    /// Nil when the read fails, unlike `diskUsage().free`, which would say zero.
+    /// Nil when the read fails. Cleanup measures this independently of the scan.
     public static func availableCapacity() -> Int64? {
         validCapacity((try? URL(fileURLWithPath: "/").resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity)
     }
@@ -66,10 +85,15 @@ public struct SystemProvider: Provider {
     static let dataVolume = "/System/Volumes/Data"
     static let volumes = ["/": "System volume", "/System/Volumes/Preboot": "Preboot", "/System/Volumes/VM": "Swap and sleep image", "/System/Volumes/Update": "Staged updates"]
 
+    static func mountedVolumeSize(_ used: Int64?) -> Measure {
+        guard let used, used >= 0 else { return .notMeasured }
+        return .bytes(used)
+    }
+
     public func scan(_ ctx: ScanContext) async -> ProviderResult {
         // A volume that's mounted but can't be measured stays listed, as not measured.
         let mounted = Self.volumes.sorted { $0.key < $1.key }.filter { Self.isMountPoint($0.key) }
-        let facts = mounted.map { path, name in Fact(.macOSVolume, key: name, name: name, onDisk: Self.spaceUsed(path).map(Measure.bytes) ?? .notMeasured) }
+        let facts = mounted.map { path, name in Fact(.macOSVolume, key: name, name: name, onDisk: Self.mountedVolumeSize(Self.spaceUsed(path))) }
         let failed = facts.filter { $0.onDisk.bytes == nil }.compactMap(\.name)
         var owners = [Owner(id: "macos", name: "macOS", kind: .system, location: "System, Preboot, VM and Update volumes", isOwnVolume: true, items: facts.map(Rules.item))]
         let clt = "/Library/Developer/CommandLineTools"
@@ -80,8 +104,8 @@ public struct SystemProvider: Provider {
                                 items: [Rules.item(Fact(.commandLineTools, onDisk: size.onDisk, path: clt))]))
         }
         let coverage = failed.isEmpty
-            ? CoverageEntry(area: area, status: .measured, detail: "Disk capacity, purgeable space and macOS volumes.")
-            : CoverageEntry(area: area, status: .failed, detail: "Disk capacity and purgeable space measured; macOS didn't report the size of: \(failed.joined(separator: ", ")).")
+            ? CoverageEntry(area: area, status: .measured, detail: "Mounted macOS volumes.")
+            : CoverageEntry(area: area, status: .failed, detail: "macOS didn't report the size of \(failed.joined(separator: ", ")).")
         return ProviderResult(owners: owners, coverage: [coverage])
     }
 }

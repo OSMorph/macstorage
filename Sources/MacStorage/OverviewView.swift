@@ -9,19 +9,21 @@ struct OverviewView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     hero(s)
-                    DiskBar(snapshot: s, accounting: acc)
+                    if s.disk.isValid {
+                        DiskBar(snapshot: s, accounting: acc)
+                    }
                     HStack(alignment: .top, spacing: 12) {
                         TierTile(tier: .safe, accounting: acc) { model.section = .cleanup }
                         TierTile(tier: .probablySafe, accounting: acc, action: nil)
-                        Tile(title: { TierBadge(tier: .review) }, value: formatBytes(acc.reviewOnDisk), unit: "on disk",
-                             note: "Your own data. Nothing estimated: only you can decide what goes.")
-                        Tile(title: { Text(s.isPartial ? "Not scanned or attributed yet" : "Not attributed yet") }, value: formatBytes(acc.unattributedOnDisk), unit: "on disk",
-                             note: s.isPartial ? partialNote(s)
-                                : s.disk.dataVolumeUsed == nil ? "Everything no owner accounts for, including other volumes: this scan didn't measure the Data volume."
-                                : model.fullDiskAccess || model.demo ? "Mostly outside your home folder (/Applications, /Library, /private), which this scan didn't measure, and local snapshots."
-                                : "Folders macOS hides without Full Disk Access, plus places outside your home folder this scan didn't measure.",
+                        Tile(title: { TierBadge(tier: .review) }, value: acc.reviewOnDisk?.sizeText ?? "None listed", unit: "on this Mac",
+                             note: "Excludes data inside VMs. You decide what goes.")
+                        let unattributed = acc.unattributedOnDisk
+                        Tile(title: { Text(s.isPartial ? "Not scanned or attributed yet" : "Not attributed yet") },
+                             value: unattributed.map(formatBytes) ?? "Not measured", unit: unattributed == nil ? "" : "on disk",
+                             note: attributionNote(s),
                              link: ("See scan coverage", { model.section = .coverage }))
                     }
+                    sinceLastScan
                     Text("Biggest owners").font(.headline)
                     OwnerRanking(model: model, snapshot: s, accounting: acc)
                     Text("The solid part of each bar estimates what Mac tools could remove or the app could move to the Trash. It covers Safe and Probably safe items. Items in the Trash still take space until deleted. The bars exclude cleanup inside VMs because that space may stay in the VM's disk file. On disk counts hard links once per folder measured. Each APFS clone includes shared blocks, shown in the item details.")
@@ -32,26 +34,81 @@ struct OverviewView: View {
         }
     }
 
-    /// What a stopped scan's unattributed space includes.
-    private func partialNote(_ s: Snapshot) -> String {
-        let areas = s.unfinishedAreas.filter { $0 != "Folder sizes" }
-        return "Includes " + (areas.isEmpty ? "folders this stopped scan didn't size" : "what this stopped scan didn't reach (\(areas.joined(separator: ", ")))")
-            + (model.fullDiskAccess || model.demo ? ", and anything outside your home folder" : ", folders macOS hides without Full Disk Access, and anything outside your home folder")
-            + (s.disk.dataVolumeUsed == nil ? ", and other volumes (the Data volume wasn't measured)." : ".")
+    @ViewBuilder private var sinceLastScan: some View {
+        let pair = model.latestComparison
+        if model.isFirstSavedScan || pair != nil {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text("Since the last scan").font(.headline).accessibilityAddTraits(.isHeader)
+                    if let pair {
+                        Text("\(pair.earlierLabel) to \(pair.laterLabel)").font(.callout)
+                        Spacer()
+                        Button("Compare scans", action: model.compareScans)
+                            .buttonStyle(.link).fixedSize().snapshotMarker("scan-compare")
+                    }
+                }
+                if let pair {
+                    let digest = pair.digest
+                    let disk = Text(pair.diskText).font(.title3.weight(.semibold))
+                    if pair.diskDelta == nil { disk.snapshotMarker("scan-disk-gap") } else { disk }
+                    if let legacy = pair.legacyText {
+                        Text(legacy).snapshotMarker("scan-legacy")
+                    } else if let empty = digest.emptyText {
+                        Text(empty)
+                    }
+                    ForEach(digest.findings) { finding in
+                        let row = Text(finding.text)
+                        if finding.id == digest.findings.first?.id, pair.diskDelta != nil, pair.legacyText == nil {
+                            row.snapshotMarker("scan-digest")
+                        } else { row }
+                    }
+                    if let overflow = digest.overflowText { Text(overflow).font(.callout) }
+                    if let gaps = digest.gapText { Text(gaps).font(.callout) }
+                } else {
+                    Text(ScanDigest.firstScanText).snapshotMarker("scan-first")
+                }
+            }
+            .monospacedDigit()
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary))
+        }
+    }
+
+    private func attributionNote(_ s: Snapshot) -> String {
+        guard s.disk.isValid else { return "This scan has no reliable disk capacity reading." }
+        let otherVolumes = " This includes other volumes because the Data volume reading was missing or inconsistent."
+        if s.isPartial {
+            let areas = s.unfinishedAreas.filter { $0 != "Folder sizes" }
+            return "Includes " + (areas.isEmpty ? "folders this stopped scan didn't size" : "what this stopped scan didn't reach (\(areas.joined(separator: ", ")))")
+                + (model.fullDiskAccess || model.demo ? ", and anything outside your home folder." : ", folders macOS hides without Full Disk Access, and anything outside your home folder.")
+                + (s.unattributed == nil ? otherVolumes : "")
+        }
+        if s.unattributed == nil { return "Everything no owner accounts for." + otherVolumes }
+        return model.fullDiskAccess || model.demo
+            ? "Mostly outside your home folder (/Applications, /Library, /private), which this scan didn't measure, and local snapshots."
+            : "Folders macOS hides without Full Disk Access, plus places outside your home folder this scan didn't measure."
     }
 
     /// Disk figures as the scan measured them, dated so they aren't read as current.
     private func hero(_ s: Snapshot) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(formatBytes(s.disk.used)).font(.system(size: 34, weight: .semibold)).monospacedDigit()
-                Text("used of \(formatBytes(s.disk.total))").foregroundStyle(.secondary)
-                Text("· \(formatBytes(s.disk.free)) free, plus \(formatBytes(s.disk.purgeable)) macOS can purge on its own").foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer()
-                if let f = model.history.forecast() {
-                    Button(forecastText(f)) { model.section = .history }.buttonStyle(.link)
+            if s.disk.isValid {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(formatBytes(s.disk.used)).font(.system(size: 34, weight: .semibold)).monospacedDigit()
+                    Text("used of \(formatBytes(s.disk.total))").foregroundStyle(.secondary)
+                    let purgeable = s.disk.purgeable > 0 && s.disk.purgeable <= s.disk.used
+                        ? ", plus \(formatBytes(s.disk.purgeable)) macOS can purge on its own" : ""
+                    Text("· \(formatBytes(s.disk.free)) free\(purgeable)").foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    if let f = model.scanForecast {
+                        Button(forecastText(f)) { model.section = .history }.buttonStyle(.link)
+                    }
                 }
+            } else {
+                Text("Disk usage unavailable").font(.title2.weight(.semibold))
             }
             Text("As of the scan on \(s.date.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary)
         }

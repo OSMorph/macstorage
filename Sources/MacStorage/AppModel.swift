@@ -56,19 +56,17 @@ final class AppModel {
     let demo: Bool
     private(set) var snapshot: Snapshot? {
         didSet {
-            // Even a refreshed list with the same scan date and owner totals is no longer
-            // the saved observation. Only a load or a successful save can establish that.
-            scanSource = .live
-            cancelNixRoots()
-            diagnostics = nil
-            cacheChanges = []
+            invalidateScanEvidence()
             refreshPlan()
             // Levels measured for another scan, or during a first scan, don't match this one.
             if oldValue?.date != snapshot?.date || oldValue?.isPartial != snapshot?.isPartial { forgetMeasuredFolders() }
         }
     }
     private enum ScanSource { case saved, unsaved, live }
-    @ObservationIgnored private var scanSource = ScanSource.live
+    @ObservationIgnored private var latestRefresh: [String: UUID] = [:]
+    private var scanSource = ScanSource.live {
+        didSet { if scanSource != .saved { openComparison = false } }
+    }
     private typealias ScanDiagnostics = (session: Diagnostics.Session, fullDiskAccess: Bool)
     @ObservationIgnored private var diagnostics: ScanDiagnostics?
     // A new scan can't rule out an unreadable cleanup attempt. Only recovery can.
@@ -93,9 +91,13 @@ final class AppModel {
     let measuredFolders = FolderMeasurements()
     var search = ""
     /// A run History should open (from "View its receipt" or the results).
-    var openRunID: UUID?
+    var openRunID: UUID? {
+        didSet { if openRunID != nil { openComparison = false; openCacheID = nil } }
+    }
     /// A cache History should reveal, consumed once by the view.
     var openCacheID: String?
+    /// Consumed once by History to reveal the selected dates.
+    var openComparison = false
 
     /// Automatic items ticked in Cleanup, and the entries picked for Review items.
     var selected: Set<String> = [] { didSet { refreshPlan() } }
@@ -168,7 +170,7 @@ final class AppModel {
     }
 
     init(demo: Bool, scenario: Demo.Scenario? = nil, cacheScenario: Demo.CacheScenario? = nil,
-         nixScenario: Demo.NixScenario? = nil) {
+         nixScenario: Demo.NixScenario? = nil, scanScenario: Demo.ScanScenario? = nil) {
         self.demo = demo
         fullDiskAccess = demo || FullDiskAccess.isGranted
         if demo {
@@ -183,8 +185,9 @@ final class AppModel {
             } else if let scenario {
                 load(Demo.exampleSnapshot(), history: Demo.exampleHistory(scenario))
             } else {
-                load(Demo.snapshot(), history: Demo.history())
-                diagnostics = (Demo.diagnostics(), fullDiskAccess)
+                let example = Demo.scanExample(scanScenario)
+                load(example.snapshot, history: example.history)
+                if scanScenario == nil { diagnostics = (Demo.diagnostics(), fullDiskAccess) }
             }
             loading = false
         } else {
@@ -200,7 +203,7 @@ final class AppModel {
                 }
                 incompleteRecovery = incomplete
                 for id in unsavedIDs { unsavedRuns[id] = "History is showing the recovered copy." }
-                if let saved { load(saved, history: history) } else { self.history = history }
+                if let saved { load(saved, history: history) } else { replaceHistory(history) }
                 loading = false
             }
         }
@@ -213,11 +216,24 @@ final class AppModel {
     var accounting: Accounting? { snapshot.map { Accounting($0, cleaned: Set(cleaned.keys), partlyCleaned: Set(cleanupState.partlyCleaned.keys)) } }
     var isRunning: Bool { if case .running? = sheet { true } else { false } }
 
-    private func load(_ snapshot: Snapshot, history: History, source: ScanSource = .saved) {
-        self.snapshot = snapshot
-        self.history = history
-        scanSource = source
-        updateCacheChanges()
+    /// A replacement retires all re-lists, even on the same date. Updating one item leaves the others valid.
+    func setSnapshot(_ replacement: Snapshot?) {
+        latestRefresh.removeAll()
+        snapshot = replacement
+    }
+
+    // Even a refreshed list with the same scan date and owner totals is no longer the saved observation.
+    private func invalidateScanEvidence() {
+        scanSource = .live
+        cancelNixRoots()
+        diagnostics = nil
+        cacheChanges = []
+    }
+
+    private func load(_ snapshot: Snapshot, history saved: History? = nil) {
+        setSnapshot(snapshot)
+        if let saved { replaceHistory(saved, matching: snapshot) }
+        else if !snapshot.isPartial { scanSource = .unsaved }
         cleanupState = CleanupState(runs: history.runs, after: snapshot.date)
         dropRemovedPicks()
         // Safe items start ticked, except what a cleanup since this scan cleaned or skipped.
@@ -227,7 +243,61 @@ final class AppModel {
 
     private func updateCacheChanges() {
         guard !incompleteRecovery, scanSource == .saved, let snapshot, !isRunning else { return }
-        cacheChanges = history.cacheChanges(for: snapshot, unsavedRunIDs: Set(unsavedRuns.keys))
+        cacheChanges = history.cacheChanges(for: snapshot, unsavedRunIDs: pendingRunIDs)
+    }
+
+    // MARK: Saved scan comparisons
+
+    // The latest pair belongs to the saved history. Only a matching detail can show
+    // it on Overview, even when a re-listed item has exactly the same size.
+    private var latestPair: ScanComparison?
+    var latestComparison: ScanComparison? { scanSource == .saved ? latestPair : nil }
+    var isFirstSavedScan: Bool { scanSource == .saved && history.scans.count == 1 }
+    var scanForecast: Forecast? { scanSource == .saved ? history.forecast() : nil }
+
+    private var latestIndices: (from: Int, to: Int) {
+        (max(0, history.scans.count - 2), max(0, history.scans.count - 1))
+    }
+    private var scanSelection = (from: 0, to: 0)
+    private(set) var historyComparison: ScanComparison?
+    var scanFrom: Int {
+        get { scanSelection.from }
+        set {
+            guard newValue != scanFrom, history.scans.indices.contains(newValue) else { return }
+            scanSelection.from = newValue
+            updateSelection()
+        }
+    }
+    var scanTo: Int {
+        get { scanSelection.to }
+        set {
+            guard newValue != scanTo, history.scans.indices.contains(newValue) else { return }
+            scanSelection.to = newValue
+            updateSelection()
+        }
+    }
+
+    private func replaceHistory(_ saved: History, matching detail: Snapshot? = nil) {
+        history = saved
+        scanSource = detail.flatMap { saved.matchingScanIndex(for: $0) } == nil ? .live : .saved
+        scanSelection = latestIndices
+        updateHistoryEvidence()
+    }
+
+    private func comparison(_ indices: (from: Int, to: Int)) -> ScanComparison? {
+        let excluded = incompleteRecovery ? Set(history.runs.map(\.id)) : pendingRunIDs
+        return history.comparison(from: indices.from, to: indices.to, unsavedRunIDs: excluded)
+    }
+
+    private func updateSelection() {
+        let ordered = (min(scanFrom, scanTo), max(scanFrom, scanTo))
+        historyComparison = ordered == latestIndices ? latestPair : comparison(scanSelection)
+    }
+
+    private func updateHistoryEvidence() {
+        latestPair = comparison(latestIndices)
+        updateSelection()
+        updateCacheChanges()
     }
 
     /// Picked entries already in the Trash can't be picked again.
@@ -277,7 +347,7 @@ final class AppModel {
                     Task { @MainActor in
                         guard self.scanID == id else { return }
                         self.scanning = p
-                        if firstScan, !p.owners.isEmpty { self.snapshot = p.partialSnapshot() }
+                        if firstScan, !p.owners.isEmpty { self.setSnapshot(p.partialSnapshot()) }
                     }
                 }
             } onCancel: {
@@ -306,13 +376,13 @@ final class AppModel {
 
     private func keepPartial(_ partial: Snapshot) {
         guard snapshot == nil || snapshot?.isPartial == true else { return }
-        load(partial, history: history, source: .live)
+        load(partial)
     }
 
     private func save(_ result: Snapshot, retry: Bool = false, diagnostics: ScanDiagnostics? = nil) async {
         savingScan = true
         defer { savingScan = false }
-        let store = store, unsavedAtStart = Set(unsavedRuns.keys)
+        let store = store, unsavedAtStart = pendingRunIDs
         let outcome: Result<History, Error> = await offload {
             Result<History, Error> { try store.save(result); return store.loadHistory() }
         }
@@ -322,20 +392,18 @@ final class AppModel {
             pendingScan = nil
             // Runs whose record couldn't be saved stay as they are in memory (complete),
             // even if a run retry just finished while this scan was being saved.
-            let unsaved = unsavedAtStart.union(unsavedRuns.keys)
+            let unsaved = unsavedAtStart.union(pendingRunIDs)
             var merged = saved
             merged.keepUnsaved(history.runs.filter { unsaved.contains($0.id) })
             if retry {
                 // Keep checkbox changes and any re-listed items made since the failure.
-                history = merged
-                if scanSource == .unsaved { scanSource = .saved }
-                updateCacheChanges()
+                replaceHistory(merged, matching: scanSource == .unsaved ? snapshot : nil)
             } else {
                 load(result, history: merged)
             }
         case .failure(let error):
             scanSaveError = "This scan couldn't be saved in full (\(error.localizedDescription)). You can still view its results."
-            if !retry { load(result, history: history, source: .unsaved) }
+            if !retry { load(result) }
             pendingScan = result
         }
         if !retry { self.diagnostics = diagnostics }
@@ -507,18 +575,27 @@ final class AppModel {
     /// The last record save started. Saves run one at a time, so an older copy never lands
     /// after a newer one, and reads of the saved files wait for the saves before them.
     @ObservationIgnored private var lastSave: Task<Void, Never>?
+    // Queued retries can overlap. Only the last pending write for an ID can make
+    // its observations eligible, including while a scan reloads the compact log.
+    @ObservationIgnored private var pendingRunSaves: [UUID: UUID] = [:]
+    private var pendingRunIDs: Set<UUID> { Set(unsavedRuns.keys).union(pendingRunSaves.keys) }
 
     /// Saves the run as History holds it when its turn comes (`run` if History doesn't have
     /// it), so a retry queued before a later Trash deletion saves that deletion too.
     func persistLatest(_ run: RunRecord) async {
-        guard !demo else { return }
+        guard !demo else { updateHistoryEvidence(); return }
+        let token = UUID()
+        pendingRunSaves[run.id] = token
+        updateHistoryEvidence()
         let previous = lastSave, store = store
         let saving = Task {
             await previous?.value
             let record = history.runs.first { $0.id == run.id } ?? run
             let error: String? = await offload { do { try store.save(record); return nil } catch { return error.localizedDescription } }
             unsavedRuns[run.id] = error.map { "This cleanup's record couldn't be saved (\($0)). The cleanup itself is done." }
-            updateCacheChanges()
+            guard pendingRunSaves[run.id] == token else { return }
+            pendingRunSaves[run.id] = nil
+            updateHistoryEvidence()
         }
         lastSave = saving
         await saving.value
@@ -584,16 +661,19 @@ final class AppModel {
     /// full scan. Returns false if the folder couldn't be listed completely. Demo mode lists
     /// nothing: the sample list stands.
     func refresh(_ itemID: String) async -> Bool {
-        guard let snapshot, let o = snapshot.owners.firstIndex(where: { $0.items.contains { $0.id == itemID } }),
+        guard !Task.isCancelled, let snapshot,
+              let o = snapshot.owners.firstIndex(where: { $0.items.contains { $0.id == itemID } }),
               let i = snapshot.owners[o].items.firstIndex(where: { $0.id == itemID }) else { return false }
         if demo {
-            scanSource = .live
-            cacheChanges = []
+            invalidateScanEvidence()
         } else {
-            let context = ScanContext(tools: Shell(tools: await locator()), fullDiskAccess: fullDiskAccess)
+            let request = UUID()
+            latestRefresh[itemID] = request
+            let tools = await locator()
+            guard !Task.isCancelled, latestRefresh[itemID] == request else { return false }
+            let context = ScanContext(tools: Shell(tools: tools), fullDiskAccess: fullDiskAccess)
             guard let fresh = await LanguageCachesProvider.refreshed(snapshot.owners[o].items[i], context),
-                  let current = self.snapshot, current.date == snapshot.date, current.owners.indices.contains(o),
-                  current.owners[o].items.indices.contains(i), current.owners[o].items[i].id == itemID else { return false }
+                  !Task.isCancelled, latestRefresh[itemID] == request else { return false }
             self.snapshot?.owners[o].items[i] = fresh
         }
         cleanupState.skipped.remove(itemID)
@@ -603,7 +683,18 @@ final class AppModel {
 
     // MARK: Navigation
 
+    func compareScans() {
+        guard latestComparison != nil else { return }
+        scanSelection = latestIndices
+        historyComparison = latestPair
+        openRunID = nil
+        openCacheID = nil
+        openComparison = true
+        section = .history
+    }
+
     func showCacheHistory(_ itemID: String) {
+        openComparison = false
         openRunID = nil
         openCacheID = itemID
         section = .history
@@ -653,9 +744,6 @@ final class AppModel {
         measuredFolders.forget()
         if snapshot?.folders[folderPath] == nil { folderPath = "~"; selectedFolder = nil }
     }
-
-    /// For the automated screenshot tour: show the welcome screen without data.
-    func setSnapshot(_ s: Snapshot?) { snapshot = s }
 }
 
 private extension History {

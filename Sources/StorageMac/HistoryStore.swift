@@ -185,11 +185,7 @@ public struct HistoryStore: Sendable {
             if run.steps[i].step.approvedTargets.count > limit {
                 run.steps[i].step.approvedTargets = Array(run.steps[i].step.approvedTargets.prefix(limit))
             }
-            let executed = run.steps[i].executed
-            if executed.count > 3 || executed.contains(where: { $0.count > 2_000 }) {
-                run.steps[i].executed = executed.prefix(3).map { $0.count > 2_000 ? String($0.prefix(2_000)) + " …" : $0 }
-                    + (executed.count > 3 ? ["… and \(plural(executed.count - 3, "more command")) (see the receipt)"] : [])
-            }
+            run.steps[i].executed = run.steps[i].compactCommands
         }
         return run
     }

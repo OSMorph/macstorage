@@ -9,13 +9,27 @@ final class CacheHistoryStoreTests: XCTestCase {
 
     override func tearDownWithError() throws { try FileManager.default.removeItem(at: folder) }
 
-    func testSameSecondReplacementKeepsTheOldPairOnEitherWriteFailureAndRetriesOnce() throws {
+    func testSameOwnerTotalCannotMatchRedistributedCacheSizes() throws {
         var old = example.snapshot
         for (i, bytes) in [Int64(400_000_000), 3_600_000_000].enumerated() {
             old.owners[0].items[i].onDisk = .bytes(bytes)
             old.owners[0].items[i].reclaimable = .bytes(bytes)
             old.owners[0].items[i].targets[0].bytes = bytes
         }
+        let store = HistoryStore(folder: folder)
+        try store.save(old)
+        XCTAssertNil(store.loadHistory().matchingScanIndex(for: example.snapshot))
+        try store.save(example.snapshot)
+        let scans = HistoryStore(folder: folder).loadHistory().scans
+        XCTAssertEqual(scans.map { $0.owners["go"] }, [4_000_000_000, 4_000_000_000])
+        XCTAssertEqual(scans.map { $0.itemSize("go/goBuildCache") }, [400_000_000, 2_400_000_000])
+        XCTAssertEqual(scans.map { $0.itemSize("go/goModuleCache") }, [3_600_000_000, 1_600_000_000])
+    }
+
+    func testSameSecondReplacementKeepsTheOldPairOnEitherWriteFailureAndRetriesOnce() throws {
+        var old = example.snapshot
+        // A folder move changes cache advice without changing any category measurement.
+        old.owners[0].items[0].resolvedPath = "/other/go-build"
         XCTAssertEqual(ScanSummary(old), ScanSummary(example.snapshot))
         var replacement = example.snapshot
         replacement.date.addTimeInterval(0.65)
@@ -25,7 +39,9 @@ final class CacheHistoryStoreTests: XCTestCase {
             for run in example.history.runs { try store.save(run) }
             try store.save(old)
             let prior = store.loadHistory()
+            XCTAssertEqual(prior.cacheChanges(for: old).first?.intervals.last?.next, .relocated(date: old.date))
             XCTAssertNil(prior.cacheChanges(for: old).first?.advice)
+            XCTAssertNotNil(prior.cacheChanges(for: replacement).first?.advice)
 
             // Block only this file's atomic replacement, leaving the other writable.
             let path = store.folder.appending(path: file).path
@@ -42,7 +58,7 @@ final class CacheHistoryStoreTests: XCTestCase {
             try reopened.save(replacement)
             let retried = try XCTUnwrap(store.loadSnapshot())
             XCTAssertEqual(retried, example.snapshot)
-            XCTAssertEqual(store.loadHistory().scans, [ScanSummary(old), ScanSummary(retried)])
+            XCTAssertEqual(store.loadHistory(), History(scans: [ScanSummary(old), ScanSummary(retried)], runs: prior.runs))
             XCTAssertTrue(store.loadHistory().cacheChanges(for: retried).isEmpty)
 
             var later = example.snapshot

@@ -210,7 +210,21 @@ public struct Item: Codable, Identifiable, Equatable, Sendable {
     public var name: String
     /// Allocated on disk. Hard links count once within one measurement; blocks shared
     /// between APFS clones count in full (`sharedBytes` says how much is shared).
-    public var onDisk: Measure
+    public var onDisk: Measure {
+        get {
+            if let bytes = recordedOnDisk.bytes, bytes < 0 { return .notMeasured }
+            return recordedOnDisk
+        }
+        set { recordedOnDisk = newValue }
+    }
+
+    // Preserve signed readings only for re-encoding and matching pre-R5 saves.
+    fileprivate var recordedOnDisk: Measure
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, name, recordedOnDisk = "onDisk", sharedBytes, reclaimable, reclaimableIsUpperBound
+        case tier, explanation, basis, action, targets, targetUnit, targetsComplete, path, resolvedPath, appBundleID, scopeGuard
+    }
+
     /// Bytes of `onDisk` shared with other files (APFS clones), so not freed by removing this.
     public var sharedBytes: Int64?
     /// What the user would get back.
@@ -246,7 +260,7 @@ public struct Item: Codable, Identifiable, Equatable, Sendable {
         self.id = id
         self.kind = kind
         self.name = name
-        self.onDisk = onDisk
+        self.recordedOnDisk = onDisk
         self.sharedBytes = sharedBytes
         self.reclaimable = reclaimable
         self.reclaimableIsUpperBound = reclaimableIsUpperBound
@@ -282,11 +296,9 @@ public struct Owner: Codable, Identifiable, Equatable, Sendable {
     /// True when the owner's space is on another volume than the Data volume (Nix, macOS).
     public var isOwnVolume: Bool
     /// What the owner occupies on the Mac when that differs from the sum of its items:
-    /// a container engine's VM disk, whose items are sized inside the VM. When the disk
-    /// file can't be found, the sum of the items stands in, as a lower bound.
+    /// a container engine's VM disk, whose items are sized inside the VM.
     public var hostBytes: Int64?
-    /// True when the owner occupies a VM disk on the Mac that couldn't be measured, so
-    /// the sum of its items stands in.
+    /// True when the VM disk on the Mac couldn't be measured.
     public var hostSizeUnknown: Bool?
     public var items: [Item]
 
@@ -308,26 +320,61 @@ public struct Owner: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
-    public var onDisk: Int64 { hostBytes ?? items.compactMap(\.onDisk.bytes).reduce(0, +) }
+    /// Used to retain and sort listed owners even when only the VM contents were measured.
+    public var onDisk: Int64 {
+        if let hostBytes { return max(0, hostBytes) }
+        return items.compactMap(\.onDisk.bytes).byteTotal ?? .max
+    }
+
+    /// Even without VM metadata, guest contents and derived slack cannot measure the disk file.
+    var hostItems: some Collection<Item> {
+        items.lazy.filter { item in
+            switch item.kind {
+            case .dockerBuildCache, .dockerUnusedImages, .dockerStoppedContainers, .dockerUnusedVolumes, .dockerDiskSlack,
+                 .podmanUnusedImages, .podmanStoppedContainers, .podmanUnusedVolumes: false
+            default: true
+            }
+        }
+    }
+
+    /// Keep the contributions separate so disk totals can distinguish overflow from exactly Int64.max.
+    var hostParts: [Int64] {
+        if hostSizeUnknown == true { return [] }
+        if let hostBytes { return hostBytes >= 0 ? [hostBytes] : [] }
+        return hostItems.compactMap(\.onDisk.bytes)
+    }
 
     /// What the owner takes on the Mac's disk, for disk totals: zero when its VM disk
     /// couldn't be measured (the sizes inside a VM say nothing reliable about the disk file).
-    public var hostOnDisk: Int64 { hostSizeUnknown == true ? 0 : onDisk }
+    public var hostOnDisk: Int64 { hostParts.byteTotal ?? .max }
 
     /// True when an item that adds to the total wasn't measured (a macOS volume that didn't
     /// report its size), so the total leaves part of the owner out.
     public var isMissingParts: Bool {
-        hostBytes == nil && items.contains { $0.onDisk.bytes == nil && !$0.kind.isCountedInAnotherItem }
+        hostBytes == nil && hostItems.contains { $0.onDisk.bytes == nil && !$0.kind.isCountedInAnotherItem }
     }
 
     /// `onDisk` as shown: unknown when the VM disk couldn't be measured, not measured when
     /// none of its items was, a lower bound when an item's size is or an item is missing.
     public var onDiskMeasure: Measure {
         if hostSizeUnknown == true { return .unknown }
-        guard hostBytes == nil else { return .bytes(onDisk) }
-        if !items.isEmpty, items.allSatisfy({ $0.onDisk.bytes == nil }) { return .notMeasured }
-        let partial = isMissingParts || items.contains { if case .atLeast = $0.onDisk { true } else { false } }
-        return partial ? .atLeast(onDisk) : .bytes(onDisk)
+        if let hostBytes { return hostBytes >= 0 ? .bytes(hostBytes) : .unknown }
+        let parts = hostParts
+        if !items.isEmpty, parts.isEmpty { return hostItems.isEmpty ? .unknown : .notMeasured }
+        guard let bytes = parts.byteTotal else { return .atLeast(.max) }
+        let partial = isMissingParts || hostItems.contains { if case .atLeast = $0.onDisk { true } else { false } }
+        return partial ? .atLeast(bytes) : .bytes(bytes)
+    }
+
+    /// Older writers used the original signed readings both for the sum and to identify gaps.
+    func matchesPriorRelease(total: Int64?, unmeasured: Bool) -> Bool {
+        if hostSizeUnknown == true { return total == nil && unmeasured }
+        if let hostBytes { return total == hostBytes && !unmeasured }
+        let sizes = items.compactMap(\.recordedOnDisk.bytes)
+        guard let sum = sizes.byteTotal, sum == total else { return false }
+        let missing = (!items.isEmpty && sizes.isEmpty)
+            || items.contains { $0.recordedOnDisk.bytes == nil && !$0.kind.isCountedInAnotherItem }
+        return unmeasured == missing
     }
 }
 

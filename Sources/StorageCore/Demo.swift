@@ -132,19 +132,99 @@ public enum Demo {
         ])
     }
 
-    /// Nine weekly scans ending at the demo snapshot, with one earlier cleanup.
-    public static func history() -> History {
-        let week: TimeInterval = 7 * 86_400
-        let used: [Double] = [440, 446, 455, 459, 468, 439, 458, 470, 482.7]
-        let docker: [Double] = [36, 41, 46, 34, 39, 44, 33, 42, 50.1]
-        let scans = used.indices.map { i in
-            ScanSummary(date: scanDate.addingTimeInterval(-Double(used.count - 1 - i) * week), used: gb(used[i]), free: gb(994.7 - used[i]),
-                        owners: ["docker": gb(docker[i]), "downloads": gb(58 + Double(i) * 0.75)], names: ["docker": "Docker Desktop", "downloads": "Downloads"],
-                        events: i == 8 ? [ScanEvent(ownerID: "docker", text: "New builds of 4 projects"), ScanEvent(ownerID: "downloads", text: "2 disk images added")]
-                            : i == 5 ? [ScanEvent(ownerID: "docker", text: "Pruned in a cleanup")] : [])
-        }
-        return History(scans: scans)
+    // MARK: Scan history
+
+    public enum ScanScenario: Sendable {
+        case firstScan, legacy, diskUnmeasured, ownerGap, incomparable
     }
+
+    /// Build the walkthrough's large target lists only once. Older readings need just
+    /// the compact measurements, never another copy of those lists.
+    public static func scanExample(_ scenario: ScanScenario? = nil) -> (snapshot: Snapshot, history: History) {
+        var scan = scenario == nil ? snapshot() : exampleSnapshot()
+        if scenario == .diskUnmeasured {
+            scan.disk = DiskUsage(total: scan.disk.total, free: nil, purgeable: 0, dataVolumeUsed: nil)
+            scan.coverage.append(CoverageEntry(area: Snapshot.volumesArea, status: .notMeasured,
+                                               detail: "Disk usage unavailable. Free space couldn’t be measured."))
+        }
+        let latest = ScanSummary(scan)
+        let week: TimeInterval = 7 * 86_400
+        var prior = latest
+        prior.date.addTimeInterval(-week)
+        let buildBytes = tenths(9)
+        prior.items?["go/goBuildCache"]?.bytes = buildBytes
+        prior.owners["go"] = buildBytes
+        if let scenario {
+            prior.used = gb(210)
+            prior.free = scan.disk.total - prior.used
+            prior.diskValid = true
+            switch scenario {
+            case .firstScan:
+                return (scan, History(scans: [latest]))
+            case .legacy:
+                prior.items = nil
+                prior.scanDuration = nil
+                prior.diskValid = nil
+            case .incomparable:
+                prior.diskValid = false
+                prior.used = 0
+                prior.free = 0
+                prior.unmeasured = prior.ownerIDs
+                prior.owners = [:]
+                prior.items = prior.items?.mapValues { var item = $0; item.bytes = nil; return item }
+            case .ownerGap:
+                var gap = prior
+                gap.date.addTimeInterval(-week)
+                gap.items?["go/goBuildCache"] = nil
+                gap.owners["go"] = nil
+                gap.names["go"] = nil
+                var older = prior
+                older.date.addTimeInterval(-2 * week)
+                return (scan, History(scans: [older, gap, prior, latest]))
+            case .diskUnmeasured:
+                break
+            }
+            return (scan, History(scans: [prior, latest]))
+        }
+
+        prior.items?["go/goModuleCache"]?.bytes = tenths(103)
+        prior.owners["go"] = buildBytes + tenths(103)
+        // npm survives, but a newly listed pnpm store changes what the total covers.
+        prior.items?["node/pnpmStore"] = nil
+        prior.items?["node/npmCache"]?.bytes = gb(5)
+        prior.owners["node"] = gb(5)
+        prior.items?["documents/documents"] = ItemRecord(kind: ItemKind.documents.rawValue, scope: "w", bytes: tenths(14))
+        prior.owners["documents"] = tenths(14)
+        prior.names["documents"] = "Documents"
+
+        let used: [Int64] = [440, 446, 455, 459, 468, 439, 458, 470]
+        let earlier = used.indices.map { i in
+            var point = prior
+            point.date = scan.date.addingTimeInterval(-Double(used.count - i) * week)
+            point.used = used[i] * gb
+            point.free = scan.disk.total - point.used
+            let downloads = i == 4 ? nil : gb(58) + Int64(i) * 750_000_000
+            point.owners["downloads"] = downloads
+            if let downloads { point.items?["downloads/downloads"]?.bytes = downloads }
+            else {
+                point.names["downloads"] = nil
+                point.items?["downloads/downloads"] = nil
+            }
+            return point
+        }
+        let start = prior.date.addingTimeInterval(20 * 60)
+        let root = "~/Library/Caches/go-build"
+        var build = Rules.item(Fact(.goBuildCache, onDisk: .bytes(buildBytes),
+                                    targets: [Target(root + "/ab/sample-d", bytes: buildBytes)], root: root))
+        build.id = "go/goBuildCache"
+        let step = CleanupStep(item: build, ownerName: "Go", approvedTargets: build.targets, expectedBytes: buildBytes, destination: .mac)
+        let result = RunRecord.StepResult(step: step, outcome: .done(measured: tenths(8)), executed: [executed(step, previewTime: start)])
+        let run = RunRecord(id: UUID(uuidString: "00000000-0000-4000-8000-000000001501")!,
+                            started: start, finished: start.addingTimeInterval(35), steps: [result])
+        return (scan, History(scans: earlier + [latest], runs: [run]))
+    }
+
+    public static func history() -> History { scanExample().history }
 
     // MARK: Direct Nix references
 

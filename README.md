@@ -37,11 +37,13 @@ To update, quit the preview and double-click the script again. Each build can ta
 
 Version 0.1.2 scans on request, recommends what to remove, runs cleanup after a preview and keeps a history with charts and a forecast.
 
-Three unreleased changes passed CI on Linux and macOS. R1 shows the Mac's free space before and after cleanup separately from what each step removed. R2 flags caches that grew back after two cleanups. You decide whether to untick them.
+Four unreleased changes passed CI on Linux and macOS. R1 shows the Mac's free space before and after cleanup separately from what each step removed. R2 flags caches that grew back after two cleanups. You decide whether to untick them.
 
 In R3, **Scan coverage → Export diagnostics…** lets you review a report from this session's scan before you copy or save it. Nothing is sent automatically. Check it before sharing, since timings and counts can still identify you.
 
-R4 is in progress. Scans list and size dead paths in the local Nix store. To see which roots directly reference a path, choose **By owner → Nix store → Current system and what it uses → Show Nix roots**. Roots can share dependencies, so removing one reference may free no space.
+In R4, scans list and size dead paths in the local Nix store. To see which roots directly reference a path, choose **By owner → Nix store → Current system and what it uses → Show Nix roots**. Roots can share dependencies, so removing one reference may free no space.
+
+R5 is in progress and unreleased. **Overview → Since the last scan** shows what grew or shrank between the last two saved scans. Choose **Compare scans** to see the readings in History or pick other dates. An item missing from one scan may still be on disk. Older scans lack item details, so you may need two new scans.
 
 Checks on managed Macs and whether Full Disk Access survives an update are still open. See [the plan](docs/PLAN.md) for evidence and remaining checks. The earlier `spikes/m0-probe/` app has separate `probe-v*` releases.
 

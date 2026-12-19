@@ -121,7 +121,9 @@ struct StatusStrips: View {
             }
             if !model.fullDiskAccess, !model.demo {
                 HStack {
-                    Label("Full Disk Access is off. Downloads, Documents and other apps' data are skipped, so their space shows as “Not attributed yet”.", systemImage: "exclamationmark.triangle.fill")
+                    let attribution = model.snapshot?.disk.isValid == false ? "." : ", so their space shows as “Not attributed yet”."
+                    Label("Full Disk Access is off. Downloads, Documents and other apps' data are skipped\(attribution)",
+                          systemImage: "exclamationmark.triangle.fill")
                     Spacer()
                     Button("Open Privacy & Security…", action: FullDiskAccess.openSettings)
                 }
@@ -139,7 +141,7 @@ struct DiskFooter: View {
     let disk: DiskUsage?
 
     var body: some View {
-        if let disk, disk.total > 0 {
+        if let disk, disk.isValid {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Macintosh HD").font(.caption).foregroundStyle(.secondary)
                 ProgressView(value: Double(disk.used), total: Double(disk.total))

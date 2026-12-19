@@ -112,7 +112,7 @@ public struct Scanner: Sendable {
         var coverage: [CoverageEntry] = []
         if !context.fullDiskAccess {
             coverage.append(CoverageEntry(area: "Full Disk Access", status: .noAccess,
-                                          detail: "Off. Downloads, Documents, Desktop, Mail, Messages and other apps' data were skipped; their space is part of \"Not attributed yet\". Turn it on in System Settings → Privacy & Security → Full Disk Access."))
+                                          detail: "Off. Downloads, Documents, Desktop, Mail, Messages and other apps' data were skipped. Turn it on in System Settings → Privacy & Security → Full Disk Access."))
         }
         var finished: [String] = []
         let areas = providers.map(\.area) + ["Folder sizes"]
@@ -145,15 +145,23 @@ public struct Scanner: Sendable {
     }
 
     /// A snapshot from what the providers found.
-    static func assemble(started: Date, owners: [Owner], coverage: [CoverageEntry], folders: [String: [FolderEntry]]) -> Snapshot {
-        let disk = SystemProvider.diskUsage()
-        // Said here, from the measurement the snapshot keeps.
-        let data = disk.dataVolumeUsed != nil ? [] : [CoverageEntry(area: "Data volume", status: .failed,
-            detail: "macOS didn't report the Data volume's size, so \"Not attributed yet\" includes other volumes.")]
-        return Snapshot(date: started, scanDuration: Date().timeIntervalSince(started), disk: disk,
-                        // Keep owners with a size, or one that's unknown or a lower bound (even of zero).
-                        owners: owners.filter { $0.onDisk > 0 || $0.items.contains { !$0.onDisk.isExact } }.sorted { $0.onDisk > $1.onDisk },
-                        coverage: (coverage + data).sorted { $0.area < $1.area }, folders: folders)
+    static func assemble(started: Date, owners: [Owner], coverage: [CoverageEntry], folders: [String: [FolderEntry]],
+                         disk: DiskUsage = SystemProvider.diskUsage()) -> Snapshot {
+        // Keep owners with a size, or one that's unknown or a lower bound (even of zero).
+        let measured = owners.filter { $0.onDisk > 0 || $0.items.contains { !$0.onDisk.isExact } }.sorted { $0.onDisk > $1.onDisk }
+        var snapshot = Snapshot(date: started, scanDuration: Date().timeIntervalSince(started), disk: disk,
+                                owners: measured, coverage: coverage, folders: folders)
+        if !disk.isValid {
+            let reason = disk.capacityMeasured == false ? "macOS didn't report both total and free space."
+                                                       : "The total and free space readings were inconsistent."
+            snapshot.coverage.append(CoverageEntry(area: "Disk capacity", status: .failed,
+                detail: "\(reason) Disk usage and unattributed space are unavailable."))
+        } else if snapshot.unattributed == nil {
+            snapshot.coverage.append(CoverageEntry(area: "Data volume", status: .failed,
+                detail: "The Data volume reading was missing or inconsistent, so \"Not attributed yet\" includes other volumes."))
+        }
+        snapshot.coverage.sort { $0.area < $1.area }
+        return snapshot
     }
 }
 

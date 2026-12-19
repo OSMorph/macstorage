@@ -48,7 +48,7 @@ public struct CleanupExecutor: Sendable {
 
     /// Recorded for the step in progress whenever the run is journaled, in case the app
     /// quits before it finishes.
-    public static let interrupted = "The app quit while this step was running, so its outcome wasn't recorded. Scan again to see what's left."
+    public static let interrupted = StepOutcome.interruptedMessage
 
     public static let notJournaled = "The cleanup record couldn't be saved, so the app stopped before changing anything else."
 

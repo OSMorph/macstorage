@@ -161,7 +161,11 @@ struct RunningPhase: View {
                     Spacer()
                     switch outcomes[i] {
                     case .skipped(let why)?: Text(why).font(.caption).foregroundStyle(Color.warningText).lineLimit(2)
-                    case let o? where o.didRun: Text(o.measured.map(formatBytes) ?? "≈ \(formatBytes(step.expectedBytes))").monospacedDigit().foregroundStyle(.secondary)
+                    case let o? where o.didRun:
+                        let effect = o.measured.map(formatBytes) ?? (step.destination == .trash
+                            ? "≈ \(formatBytes(step.expectedBytes))"
+                            : RunRecord.StepResult(step: step, outcome: o).effectText)
+                        Text(effect).monospacedDigit().foregroundStyle(.secondary)
                     case .failed?: Text("failed").foregroundStyle(Color.errorText)
                     default: Text(step.expectedText).monospacedDigit().foregroundStyle(.tertiary)
                     }

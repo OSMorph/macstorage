@@ -15,7 +15,15 @@ struct OwnersView: View {
                         ItemTable(model: model, owner: owner, accounting: acc)
                     } else {
                         Treemap(nodes: s.owners.map { o in
-                            TreemapNode(id: o.id, label: o.name, value: Double(o.hostOnDisk), reclaimable: Double(min(o.hostOnDisk, acc.reclaimable(owner: o).onHost ?? o.hostOnDisk)), color: o.kind.color)
+                            let disk = o.onDiskMeasure
+                            let r = acc.reclaimable(owner: o)
+                            let host = r.onHost
+                            let bytes = min(disk.bytes ?? 0, host ?? .max)
+                            let lower = host == nil || r.lowerBound.contains(where: \.isOnHost)
+                            let upper = r.upperBound.contains(where: \.isOnHost)
+                            return TreemapNode(id: o.id, label: o.name, disk: .init(disk),
+                                               reclaimable: .init(lower ? .atLeast(bytes) : .bytes(bytes), upperBound: upper),
+                                               color: o.kind.color)
                         }, selected: nil) { model.show(owner: $0) }
                         .frame(height: 300)
                         OwnerTable(model: model, snapshot: s, accounting: acc)
@@ -37,8 +45,9 @@ struct OwnersView: View {
     private func node(_ item: Item, _ kind: OwnerKind, _ acc: Accounting) -> TreemapNode {
         // Hatched: what cleanup gives back on the Mac, matching the totals (automatic items only).
         let counts = item.isAutomaticCleanup && item.action.destination?.isOnHost == true && !acc.cleaned.contains(item.id)
-        let reclaim = counts ? Double(item.reclaimable.bytes ?? 0) : 0
-        return TreemapNode(id: item.id, label: item.name, value: Double(item.onDisk.bytes ?? 0), reclaimable: reclaim, color: kind.color)
+        return TreemapNode(id: item.id, label: item.name, disk: .init(item.onDisk),
+                           reclaimable: .init(counts ? item.reclaimable : .bytes(0), upperBound: item.reclaimableIsUpperBound),
+                           color: kind.color)
     }
 
     private func breadcrumb(_ s: Snapshot) -> some View {

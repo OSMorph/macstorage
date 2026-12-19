@@ -78,11 +78,15 @@ struct FoldersView: View {
 
     /// The largest 200 entries, and the rest as one cell: the treemap folds slivers anyway.
     private func treemapNodes(_ entries: [FolderEntry]) -> [TreemapNode] {
+        func amount(_ entry: FolderEntry) -> TreemapNode.Amount {
+            let bytes = entry.bytes ?? 0
+            return .init(entry.isPartial ? .atLeast(bytes) : .bytes(bytes))
+        }
         let sized = entries.filter { ($0.bytes ?? 0) > 0 }
-        let nodes = sized.prefix(200).map { TreemapNode(id: $0.name, label: $0.name, value: Double($0.bytes ?? 0), reclaimable: 0, color: $0.kind.color) }
+        let nodes = sized.prefix(200).map { TreemapNode(id: $0.name, label: $0.name, disk: amount($0), color: $0.kind.color) }
         let rest = sized.dropFirst(200)
         guard !rest.isEmpty else { return nodes }
-        return nodes + [TreemapNode(id: Treemap.smallerID, label: "\(rest.count.formatted()) smaller", value: Double(rest.compactMap(\.bytes).reduce(0, +)), reclaimable: 0, color: .gray, count: rest.count)]
+        return nodes + [Treemap.smaller(rest.count, disk: .sum(rest.lazy.map(amount)))]
     }
 
     /// Home › Library › Caches: every folder above this one opens with a click.

@@ -124,18 +124,51 @@ struct ReclaimableText: View {
 // MARK: - Treemap
 
 struct TreemapNode: Identifiable {
+    struct Amount {
+        // Even Int.max entries of Int64.max bytes fit, so a fold keeps its true area and hatch ratio.
+        var bytes: Int128
+        var lowerBound = false
+        var upperBound: Bool
+
+        init(_ measure: Measure = .bytes(0), upperBound: Bool = false) {
+            bytes = Int128(measure.bytes ?? 0)
+            if case .atLeast = measure { lowerBound = true }
+            self.upperBound = upperBound && bytes > 0
+        }
+
+        static func sum(_ amounts: some Sequence<Amount>) -> Amount {
+            var total = Amount()
+            for amount in amounts {
+                total.bytes += amount.bytes
+                total.lowerBound = total.lowerBound || amount.lowerBound
+                total.upperBound = total.upperBound || amount.upperBound
+            }
+            return total
+        }
+
+        var text: String {
+            let lower = lowerBound || bytes > Int64.max
+            if lower && upperBound { return "Mixed estimates" }
+            return (lower ? "≥ " : upperBound ? "≤ " : "") + formatBytes(Int64(clamping: bytes))
+        }
+    }
+
     var id: String
     var label: String
-    var value: Double
-    var reclaimable: Double
+    var disk: Amount
+    var reclaimable = Amount()
     var color: Color
     /// How many entries the cell stands for (more than one for a "smaller" cell).
     var count = 1
 
-    // Double rounds Int64.max up to 2^63. Only a folded cell can exceed a single reading.
-    func sizeText(_ size: Double) -> String {
-        if let bytes = Int64(exactly: size) { return formatBytes(bytes) }
-        return (count > 1 ? "≥ " : "") + formatBytes(.max)
+    var weight: Double { Double(disk.bytes) }
+
+    var summary: String {
+        var text = "\(label), \(disk.text)"
+        if reclaimable.bytes > 0 || reclaimable.lowerBound {
+            text += ", \(reclaimable.text) of reclaimable space on your Mac"
+        }
+        return text
     }
 }
 
@@ -151,22 +184,21 @@ struct Treemap: View {
             let cells = Self.layout(Self.fold(nodes, area: geo.size.width * geo.size.height), in: CGRect(origin: .zero, size: geo.size))
             ZStack(alignment: .topLeading) {
                 ForEach(cells, id: \.node.id) { cell in
+                    let description = cell.node.summary + (cell.node.id == Self.smallerID ? ". See the table below." : "")
                     Group {
                         if cell.node.id == Self.smallerID {
                             // Not a control: the small entries are in the table below.
                             CellView(node: cell.node, size: cell.rect.size, isSelected: false)
-                                .help("\(cell.node.label): each is listed in the table below.")
-                                .accessibilityLabel("\(cell.node.label), \(cell.node.sizeText(cell.node.value)) together, listed in the table below")
                         } else {
                             Button { onSelect(cell.node.id) } label: {
                                 CellView(node: cell.node, size: cell.rect.size, isSelected: cell.node.id == selected)
                             }
                             .buttonStyle(.plain)
-                            .help("\(cell.node.label): \(cell.node.sizeText(cell.node.value))")
-                            .accessibilityLabel("\(cell.node.label), \(cell.node.sizeText(cell.node.value))" + (cell.node.reclaimable > 0 ? ", \(cell.node.sizeText(cell.node.reclaimable)) reclaimable on your Mac" : ""))
                             .accessibilityAddTraits(cell.node.id == selected ? .isSelected : [])
                         }
                     }
+                    .help(description)
+                    .accessibilityLabel(description)
                     .frame(width: max(0, cell.rect.width - 2), height: max(0, cell.rect.height - 2))
                     .offset(x: cell.rect.minX + 1, y: cell.rect.minY + 1)
                 }
@@ -178,28 +210,32 @@ struct Treemap: View {
 
     static let smallerID = "__smaller"
 
+    static func smaller(_ count: Int, disk: TreemapNode.Amount, reclaimable: TreemapNode.Amount = .init()) -> TreemapNode {
+        TreemapNode(id: smallerID, label: "\(count.formatted()) smaller", disk: disk, reclaimable: reclaimable, color: .gray, count: count)
+    }
+
     /// Folds nodes that would be smaller than about 40×40 points into one cell.
     static func fold(_ nodes: [TreemapNode], area: Double) -> [TreemapNode] {
-        let live = nodes.filter { $0.value > 0 }
-        let total = live.map(\.value).reduce(0, +)
+        let live = nodes.filter { $0.disk.bytes > 0 }
+        let total = live.reduce(0.0) { $0 + $1.weight }
         guard total > 0, area > 0 else { return [] }
         // One pass each way: a folder can have a hundred thousand entries.
         let threshold = total * 1_600 / area
         // A "smaller" cell passed in joins the folded one, so there's only ever one.
-        let isSmall = { (n: TreemapNode) in n.value < threshold || n.id == smallerID }
+        let isSmall = { (n: TreemapNode) in n.weight < threshold || n.id == smallerID }
         let small = live.filter(isSmall)
         guard small.count > 1 else { return live }
-        let count = small.map(\.count).reduce(0, +)
+        let count = small.reduce(0) { $0 + $1.count }
         return live.filter { !isSmall($0) }
-            + [TreemapNode(id: smallerID, label: "\(count.formatted()) smaller", value: small.map(\.value).reduce(0, +), reclaimable: 0, color: .gray, count: count)]
+            + [smaller(count, disk: .sum(small.lazy.map(\.disk)), reclaimable: .sum(small.lazy.map(\.reclaimable)))]
     }
 
     /// Squarified layout (Bruls, Huizing, van Wijk).
     static func layout(_ nodes: [TreemapNode], in rect: CGRect) -> [(node: TreemapNode, rect: CGRect)] {
-        let total = nodes.map(\.value).reduce(0, +)
+        let total = nodes.reduce(0.0) { $0 + $1.weight }
         guard total > 0, rect.width > 0, rect.height > 0 else { return [] }
         let scale = rect.width * rect.height / total
-        var items = nodes.sorted { $0.value > $1.value }.map { ($0, $0.value * scale) }
+        var items = nodes.sorted { $0.disk.bytes > $1.disk.bytes }.map { ($0, $0.weight * scale) }
         var out: [(TreemapNode, CGRect)] = []
         var free = rect, row: [(TreemapNode, Double)] = []
 
@@ -239,17 +275,17 @@ struct Treemap: View {
         var body: some View {
             ZStack(alignment: .topLeading) {
                 RoundedRectangle(cornerRadius: 4).fill(node.color)
-                if node.reclaimable > 0 {
+                if node.reclaimable.bytes > 0 {
                     // Hatched band for the reclaimable share, anchored to the bottom.
                     VStack(spacing: 0) {
                         Spacer(minLength: 0)
-                        Hatch().fill(.white.opacity(0.45)).frame(height: size.height * min(1, node.reclaimable / node.value))
+                        Hatch().fill(.white.opacity(0.45)).frame(height: size.height * min(1, Double(node.reclaimable.bytes) / node.weight))
                     }.clipShape(RoundedRectangle(cornerRadius: 4))
                 }
                 if size.width > 74, size.height > 40 {
                     VStack(alignment: .leading, spacing: 0) {
                         Text(node.label).fontWeight(.semibold).lineLimit(1)
-                        Text(node.sizeText(node.value)).font(.caption).monospacedDigit()
+                        Text(node.disk.text).font(.caption).monospacedDigit()
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 6).padding(.vertical, 2)

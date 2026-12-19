@@ -91,7 +91,7 @@ struct MeasureText: View {
     var body: some View {
         switch measure {
         case .bytes(let b): Text(formatBytes(b)).monospacedDigit()
-        case .atLeast(let b): Text("≥ " + formatBytes(b)).monospacedDigit().help("At least: the scan stopped early or some folders couldn't be read.")
+        case .atLeast(let b): Text("≥ " + formatBytes(b)).monospacedDigit().help("At least this much. The actual size may be larger.")
         case .notMeasured: Text("Not measured").foregroundStyle(.secondary)
         case .unknown: Text(unknown).foregroundStyle(.secondary)
         }

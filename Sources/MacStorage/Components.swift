@@ -157,6 +157,8 @@ struct TreemapNode: Identifiable {
     var label: String
     var disk: Amount
     var reclaimable = Amount()
+    /// Hatching can combine host destinations. Descriptions keep them separate.
+    var cleanup: [(Destination, Amount)] = []
     var color: Color
     /// How many entries the cell stands for (more than one for a "smaller" cell).
     var count = 1
@@ -165,8 +167,8 @@ struct TreemapNode: Identifiable {
 
     var summary: String {
         var text = "\(label), \(disk.text)"
-        if reclaimable.bytes > 0 || reclaimable.lowerBound {
-            text += ", \(reclaimable.text) of reclaimable space on your Mac"
+        for (destination, amount) in cleanup {
+            text += ", \(amount.text) " + (destination == .trash ? "to move to the Trash" : "of reclaimable space on your Mac")
         }
         return text
     }

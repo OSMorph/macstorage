@@ -21,9 +21,14 @@ struct OwnersView: View {
                             let bytes = min(disk.bytes ?? 0, host ?? .max)
                             let lower = host == nil || r.lowerBound.contains(where: \.isOnHost)
                             let upper = r.upperBound.contains(where: \.isOnHost)
+                            let cleanup = r.visibleDestinations.filter(\.isOnHost).map { d in
+                                let size = min(r[d], bytes)
+                                let measure: Measure = r.lowerBound.contains(d) ? .atLeast(size) : .bytes(size)
+                                return (d, TreemapNode.Amount(measure, upperBound: r.upperBound.contains(d)))
+                            }
                             return TreemapNode(id: o.id, label: o.name, disk: .init(disk),
                                                reclaimable: .init(lower ? .atLeast(bytes) : .bytes(bytes), upperBound: upper),
-                                               color: o.kind.color)
+                                               cleanup: cleanup, color: o.kind.color)
                         }, selected: nil) { model.show(owner: $0) }
                         .frame(height: 300)
                         OwnerTable(model: model, snapshot: s, accounting: acc)
@@ -43,11 +48,14 @@ struct OwnersView: View {
     }
 
     private func node(_ item: Item, _ kind: OwnerKind, _ acc: Accounting) -> TreemapNode {
-        // Hatched: what cleanup gives back on the Mac, matching the totals (automatic items only).
+        // Hatch automatic Mac tool removals and Trash moves only.
         let counts = item.isAutomaticCleanup && item.action.destination?.isOnHost == true && !acc.cleaned.contains(item.id)
-        return TreemapNode(id: item.id, label: item.name, disk: .init(item.onDisk),
-                           reclaimable: .init(counts ? item.reclaimable : .bytes(0), upperBound: item.reclaimableIsUpperBound),
-                           color: kind.color)
+        let amount = TreemapNode.Amount(counts ? item.reclaimable : .bytes(0), upperBound: item.reclaimableIsUpperBound)
+        var node = TreemapNode(id: item.id, label: item.name, disk: .init(item.onDisk), reclaimable: amount, color: kind.color)
+        if let destination = item.action.destination, amount.bytes > 0 || amount.lowerBound {
+            node.cleanup = [(destination, amount)]
+        }
+        return node
     }
 
     private func breadcrumb(_ s: Snapshot) -> some View {

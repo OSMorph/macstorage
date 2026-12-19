@@ -59,6 +59,28 @@ final class DiskUsageTests: XCTestCase {
         }
     }
 
+    func testSavedFolderShowsTheHostAllocationWithoutChangingRecordedShares() throws {
+        let oldDisk = try JSONDecoder().decode(DiskUsage.self, from: Data(#"{"total":100,"free":20,"purgeable":0}"#.utf8))
+        var scan = snapshot(oldDisk)
+        let guest = Rules.item(Fact(.podmanUnusedImages, onDisk: .bytes(30), path: "~/cache/disk"))
+        scan.owners.append(Owner(id: "vm", name: "Engine", kind: .developerTools, location: "~/cache", hostBytes: 4, items: [guest]))
+        let cache = OwnerShare(ownerID: "go", bytes: 10)
+        let folder = FolderEntry(name: "cache", bytes: 20, kind: .developerTools, owners: [OwnerShare(ownerID: "vm", bytes: 30), cache])
+        scan.folders = ["~": [folder]]
+        var saved = try JSONDecoder().decode(Snapshot.self, from: JSONEncoder().encode(scan))
+        let display = saved.folderAttribution(folder, in: "~")
+        XCTAssertEqual(display.shares, [cache, OwnerShare(ownerID: "vm", bytes: 4)])
+        XCTAssertEqual(display.total, .bytes(14))
+        XCTAssertEqual(saved, scan)
+        saved.owners[1].hostBytes = nil
+        XCTAssertEqual(saved.folderAttribution(folder, in: "~").shares, [cache])
+        XCTAssertEqual(saved.folderAttribution(folder, in: "~").total, .atLeast(10))
+        saved.owners[1].items.append(Rules.item(Fact(.podmanVMDisk, onDisk: .bytes(4), path: "~/another/disk")))
+        XCTAssertEqual(saved.folderAttribution(folder, in: "~").shares, [cache], "a mixed legacy share has no per-path breakdown")
+        saved.owners.removeLast()
+        XCTAssertEqual(saved.folderAttribution(folder, in: "~").total, .atLeast(10), "a filtered VM can leave a guest share")
+    }
+
     func testUnmarkedOwnerKeepsIndependentHostReadingsAndTheirBounds() {
         for kind in [ItemKind.dockerVMDisk, .podmanVMDisk, .goBuildCache] {
             var owner = Owner(id: "sample", name: "Sample", kind: .developerTools, location: "~",

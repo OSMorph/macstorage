@@ -228,9 +228,8 @@ public enum FolderAttribution {
             item.path.flatMap { $0 != full && isInside(full, $0) ? (owner: o.id, path: $0) : nil }
         } }
         let holder = holders.max { $0.path.count < $1.path.count }
-        let shares = holder.map { [OwnerShare(ownerID: $0.owner, bytes: size.allocated)] } ?? owners.compactMap { o -> OwnerShare? in
-            let bytes = o.items.filter { isInside($0.path, full) }.compactMap(\.onDisk.bytes).reduce(0, +)
-            return bytes > 0 ? OwnerShare(ownerID: o.id, bytes: bytes) : nil
+        let shares = holder.map { [OwnerShare(ownerID: $0.owner, bytes: size.allocated)] } ?? owners.compactMap { owner in
+            owner.folderShare { isInside($0, full) }
         }.sorted { $0.bytes > $1.bytes }
         let kind = shares.first.flatMap { s in owners.first { $0.id == s.ownerID }?.kind } ?? .personalFiles
         return FolderEntry(name: name, bytes: size.allocated, kind: kind, isPartial: !size.isComplete,

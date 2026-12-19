@@ -344,6 +344,19 @@ public struct Owner: Codable, Identifiable, Equatable, Sendable {
         return hostItems.compactMap(\.onDisk.bytes)
     }
 
+    /// VM rows locate one disk on the Mac. Only ordinary host items contribute their own sizes.
+    package func folderShare(matching contains: (String?) -> Bool) -> OwnerShare? {
+        let bytes: Int64?
+        if hostBytes != nil || hostSizeUnknown == true {
+            guard items.contains(where: { contains($0.path) }) else { return nil }
+            bytes = onDiskMeasure.bytes
+        } else {
+            bytes = hostItems.filter { contains($0.path) }.compactMap(\.onDisk.bytes).byteTotal
+        }
+        guard let bytes, bytes > 0 else { return nil }
+        return OwnerShare(ownerID: id, bytes: bytes)
+    }
+
     /// What the owner takes on the Mac's disk, for disk totals: zero when its VM disk
     /// couldn't be measured (the sizes inside a VM say nothing reliable about the disk file).
     public var hostOnDisk: Int64 { hostParts.byteTotal ?? .max }

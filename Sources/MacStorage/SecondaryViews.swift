@@ -147,12 +147,12 @@ struct FolderDetail: View {
                 Text(f.name).font(.title3.weight(.semibold))
                 Text("\(model.folderPath)/\(f.name)").font(.caption).foregroundStyle(.secondary)
                 if let b = f.bytes {
-                    let attributed = f.owners.map(\.bytes).reduce(0, +)
+                    let (shares, attributed) = snapshot.folderAttribution(f, in: model.folderPath)
                     HStack {
                         SizeBox(value: Text(formatBytes(b)), caption: f.isPartial ? "on disk, at least (some folders inside couldn't be read)" : "on disk")
-                        SizeBox(value: Text(formatBytes(attributed)), caption: "attributed to owners")
+                        SizeBox(value: Text(attributed.sizeText), caption: "attributed to owners")
                     }
-                    ForEach(f.owners, id: \.ownerID) { share in
+                    ForEach(shares, id: \.ownerID) { share in
                         if let o = snapshot.owner(share.ownerID) {
                             HStack {
                                 Button(o.name) { model.show(owner: o.id) }.buttonStyle(.link)

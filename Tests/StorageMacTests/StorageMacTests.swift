@@ -86,6 +86,46 @@ final class FileSizesTests: XCTestCase {
         XCTAssertTrue(unreadable.isPartial)
     }
 
+    func testFolderSharesUseOneMatchingVMDiskAndKeepTheMeasuredChild() throws {
+        let data = dir.appending(path: "Data")
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 64 << 10).write(to: data.appending(path: "disk"))
+        var vm = Owner(id: "vm", name: "Engine", kind: .developerTools, location: data.path, hostBytes: 4, items: [
+            Rules.item(Fact(.dockerUnusedImages, onDisk: .bytes(6), path: data.path)),
+            Rules.item(Fact(.dockerDiskSlack, onDisk: .bytes(1), path: data.path))
+        ])
+        let other = Owner(id: "other", name: "Other", kind: .apps, location: "", items: [
+            Rules.item(Fact(.appCache, onDisk: .bytes(2), path: data.path + "/cache")),
+            Rules.item(Fact(.appLogs, onDisk: .bytes(10), path: data.path + "2"))
+        ])
+        func shares() throws -> [OwnerShare] {
+            try XCTUnwrap(FolderAttribution.entry("Data", in: dir.path, owners: [vm, other], WalkOptions())).owners
+        }
+        let cache = OwnerShare(ownerID: "other", bytes: 2)
+        XCTAssertEqual(try shares(), [OwnerShare(ownerID: "vm", bytes: 4), cache])
+        let disk = try XCTUnwrap(FolderAttribution.entry("disk", in: data.path, owners: [vm], WalkOptions()))
+        XCTAssertEqual(disk.owners.first?.bytes, disk.bytes)
+        vm.hostBytes = nil
+        XCTAssertEqual(try shares(), [cache])
+    }
+
+    func testDownloadsListingFailureDiffersFromEmptyAndKeepsDocuments() async throws {
+        for readable in [false, true] {
+            let home = dir.appending(path: readable ? "empty" : "failed")
+            let documents = home.appending(path: "Documents"), downloads = home.appending(path: "Downloads")
+            try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+            try Data(repeating: 1, count: 64 << 10).write(to: documents.appending(path: "notes"))
+            if readable { try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true) }
+            else { try Data().write(to: downloads) } // Exists, but cannot be listed.
+            let result = await PersonalFilesProvider().scan(ScanContext(tools: FakeTools(), home: home.path, fullDiskAccess: true))
+            let coverage = try XCTUnwrap(result.coverage.first)
+            XCTAssertEqual(coverage.status, readable ? .measured : .failed)
+            XCTAssertTrue(coverage.detail.contains("Downloads") && coverage.detail.contains("Documents"))
+            XCTAssertEqual(result.owners.first { $0.id == "downloads" }?.onDiskMeasure, readable ? .bytes(0) : .notMeasured)
+            XCTAssertEqual(result.owners.first { $0.id == "documents" }?.onDiskMeasure, FileSizes.measure(documents.path).onDisk)
+        }
+    }
+
     func testAFolderIsOnlyOpenedWhenItsRealAndAllowed() throws {
         let fm = FileManager.default
         let home = dir.appending(path: "home"), outside = dir.appending(path: "elsewhere/inner")

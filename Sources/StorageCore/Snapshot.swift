@@ -44,6 +44,24 @@ public struct Snapshot: Codable, Equatable, Sendable {
 
     public func owner(_ id: String) -> Owner? { owners.first { $0.id == id } }
 
+    /// Older scans saved VM contents as folder shares. Use the recorded association
+    /// with the disk, but leave the saved data and freshly measured descendants alone.
+    package func folderAttribution(_ entry: FolderEntry, in path: String) -> (shares: [OwnerShare], total: Measure) {
+        let shares = entry.owners.compactMap { share -> OwnerShare? in
+            // Older scans could retain a guest share after filtering out a zero-sized VM owner.
+            guard let owner = owner(share.ownerID), share.bytes >= 0 else { return nil }
+            guard folders[path] != nil, owner.hostItems.count != owner.items.count else { return share }
+            if !owner.hostItems.isEmpty {
+                // A pre-R5 mixed share can't be split back into its original paths.
+                return disk.capacityMeasured == nil ? nil : share
+            }
+            return owner.folderShare { $0 != nil }
+        }.sorted { $0.bytes > $1.bytes }
+        guard let bytes = shares.map(\.bytes).byteTotal else { return (shares, .atLeast(.max)) }
+        if shares.count == entry.owners.count { return (shares, .bytes(bytes)) }
+        return (shares, shares.isEmpty ? .notMeasured : .atLeast(bytes))
+    }
+
     /// True for a scan that was stopped or is still running: some areas weren't measured.
     public var isPartial: Bool { coverage.contains { $0.status == .stopped } }
 

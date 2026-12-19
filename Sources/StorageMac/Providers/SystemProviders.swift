@@ -273,9 +273,12 @@ public struct PersonalFilesProvider: Provider {
             // Git checkouts inside Documents belong to the Git owner; don't count them twice.
             Fact(.documents, onDisk: documentsSize.onDisk, path: documents),
         ]
+        let coverage = listed == nil
+            ? CoverageEntry(area: area, status: .failed, detail: "Couldn't list Downloads. The Documents folder was measured separately.")
+            : CoverageEntry(area: area, status: .measured, detail: "Downloads and Documents.")
         return ProviderResult(owners: [
             Owner(id: "downloads", name: "Downloads", kind: .personalFiles, location: "~/Downloads", items: [Rules.item(facts[0])]),
             Owner(id: "documents", name: "Documents", kind: .personalFiles, location: "~/Documents", items: [Rules.item(facts[1])]),
-        ], coverage: [CoverageEntry(area: area, status: .measured, detail: "Downloads and Documents.")])
+        ], coverage: [coverage])
     }
 }

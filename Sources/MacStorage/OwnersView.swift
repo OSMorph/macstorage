@@ -69,7 +69,7 @@ struct OwnersView: View {
             } else {
                 Text("All owners")
                 Spacer()
-                Label("hatched = reclaimable", systemImage: "line.diagonal").font(.caption).foregroundStyle(.secondary)
+                Label("Hatched areas show Mac cleanup or moves to Trash", systemImage: "line.diagonal").font(.caption).foregroundStyle(.secondary)
             }
         }
     }

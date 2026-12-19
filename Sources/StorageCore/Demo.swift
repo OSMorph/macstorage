@@ -125,7 +125,7 @@ public enum Demo {
             ],
             "~/Library": [
                 FolderEntry(name: "Containers", bytes: gb(52), kind: .developerTools, owners: [OwnerShare(ownerID: "docker", bytes: gb(50.1))]),
-                FolderEntry(name: "Caches", bytes: gb(21), kind: .apps, owners: [OwnerShare(ownerID: "go", bytes: gb(3)), OwnerShare(ownerID: "slack", bytes: gb(2.1))]),
+                FolderEntry(name: "Caches", bytes: gb(21), kind: .developerTools, owners: [OwnerShare(ownerID: "go", bytes: gb(3)), OwnerShare(ownerID: "slack", bytes: gb(2.1))]),
                 FolderEntry(name: "Application Support", bytes: gb(17), kind: .apps, owners: [OwnerShare(ownerID: "slack", bytes: gb(6.2))]),
                 FolderEntry(name: "Logs", bytes: 840_000_000, kind: .system, owners: [OwnerShare(ownerID: "logs", bytes: 840_000_000)]),
             ],
